@@ -119,6 +119,7 @@ const LS_KEYS = {
   tx: 'seed:transactions',
   snapshots: 'seed:snapshots',       // { [date]: snapshot }
   eventsPersonal: 'seed:events:personal',
+  ledger: 'seed:ledger',             // 가계부 설정 (월급·모으기·고정비) — ledger.js
 };
 
 function lsReadJSON(key, fallback) {
@@ -2696,6 +2697,7 @@ function renderAll() {
 function monthKey(d) { return d.slice(0, 7); }
 
 function renderSpend() {
+  try { if (window.SeedLedger) window.SeedLedger.render(); } catch (e) { console.warn('[ledger]', e); }
   const today = todayKST();
   const thisMonth = today.slice(0, 7);
   const thisYear = today.slice(0, 4);
@@ -3692,14 +3694,45 @@ function setupTabs() {
       if (name === 'spend') renderSpend();
       if (name === 'graph') renderGraph();
       if (name === 'calendar') renderMarketCalendar();
-      if (name === 'stock') renderStock();
-      else stopStockRefresh();
+      if (name === 'stock') {
+        renderStock();
+        if (window.SeedMarket) window.SeedMarket.show(undefined);
+      } else {
+        stopStockRefresh();
+        if (window.SeedMarket) window.SeedMarket.pause();
+      }
     });
   });
   $('#snap-btn').addEventListener('click', takeSnapshot);
   setupStockSearch();
   setupInlineStockChart();
   setupMarketToggle();
+  setupSubTabs();
+}
+
+// 소비 탭(가계부/거래 내역)·주식 탭(주도주/주도섹터/…/대시보드) 하위 메뉴.
+function setupSubTabs() {
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-subtab]');
+    if (!b) return;
+    const group = b.getAttribute('data-subgroup');
+    const name = b.getAttribute('data-subtab');
+    $$(`[data-subgroup="${group}"]`).forEach(x => {
+      const on = x === b;
+      x.classList.toggle('active', on);
+      x.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (group === 'spend') {
+      $('#spend-sub-ledger').classList.toggle('hidden', name !== 'ledger');
+      $('#spend-sub-tx').classList.toggle('hidden', name !== 'tx');
+      renderSpend();
+    } else if (group === 'stock') {
+      const dash = name === 'dashboard';
+      $('#stock-sub-dashboard').classList.toggle('hidden', !dash);
+      $('#stock-sub-market').classList.toggle('hidden', dash);
+      if (window.SeedMarket) window.SeedMarket.show(dash ? null : name);
+    }
+  });
 }
 
 function esc(s) {
@@ -4285,6 +4318,11 @@ function buildTransactionsFromCsv() {
       category = isBrokerageTransfer(desc) ? 'cash' : 'transfer';
     }
 
+    // 가계부용 소비 카테고리 (여행·숙박 / 쇼핑 / 식비·카페 …). 원본 대분류 셀과 가맹점명으로 추정.
+    const rawCategory = m.category >= 0 ? String(r[m.category] || '').trim().slice(0, 30) : '';
+    const spendCat = (type === 'expense' && window.SeedLedgerCore)
+      ? window.SeedLedgerCore.classifySpend(rawCategory, desc) : undefined;
+
     const dedupeKey = `${preset.kind}:${csvState.presetKey}:${dateStr}:${amt}:${desc.slice(0, 60)}`;
     const id = 'tx-' + dateStr.replace(/-/g, '') + '-' + shortHash(dedupeKey);
 
@@ -4298,6 +4336,8 @@ function buildTransactionsFromCsv() {
       recurring: null,
       source: csvState.presetKey,
       dedupeKey,
+      ...(rawCategory ? { rawCategory } : {}),
+      ...(spendCat ? { spendCat } : {}),
     });
   }
   return out;
@@ -8456,6 +8496,18 @@ function mcBindOnce() {
     });
   }
 }
+
+// ledger.js / market.js 가 쓰는 최소한의 통로. 개인 데이터는 여전히 localStorage 안에서만 오간다.
+window.SeedBridge = {
+  API,
+  apiGet,
+  apiPost,
+  todayKST,
+  csvPresets: CSV_PRESETS,
+  getTransactions: () => state.transactions,
+  setTransactions: (arr) => { state.transactions = Array.isArray(arr) ? arr : []; },
+  notifyDataChanged: () => { try { notifyDataChanged(); } catch (e) { /* 동기화 실패는 무시 */ } },
+};
 
 window.addEventListener('DOMContentLoaded', boot);
 })();

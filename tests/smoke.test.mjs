@@ -75,7 +75,7 @@ test('경로 탈출이 막혀 있다', async () => {
 });
 
 test('화이트리스트에 있는 자산은 정상 서빙된다', async () => {
-  for (const p of ['/', '/index.html', '/app.js', '/styles.css']) {
+  for (const p of ['/', '/index.html', '/app.js', '/styles.css', '/ledger.js', '/market.js']) {
     const r = await get(p);
     assert.equal(r.status, 200, `${p} 가 ${r.status} — 화이트리스트(PUBLIC_FILES)에 빠졌을 수 있다`);
   }
@@ -276,4 +276,21 @@ test('서비스 워커가 시세 API 를 캐시하지 않는다', async () => {
   // 🔴 낡은 가격을 보여 주는 자산 앱은 고장난 것보다 나쁘다 — 틀린 줄 모르고 판단하게 된다.
   assert.match(src, /pathname\.startsWith\('\/api\/'\)/, 'API 우회 분기가 사라졌다');
   assert.doesNotMatch(src, /cache\.put\(req[\s\S]{0,40}\/api\//, 'API 응답을 캐시하고 있다');
+});
+
+// ── 주식 하위 메뉴 ──────────────────────────────────────────
+test('/api/market/status 는 국장·미국장 장 상태를 돌려준다 (네트워크 없이)', async () => {
+  const r = await get('/api/market/status');
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.ok, true);
+  assert.equal(typeof j.kr.open, 'boolean');
+  assert.equal(typeof j.us.open, 'boolean');
+});
+
+test('/api/market/* 는 GET 만 받고, 모르는 이름은 404', async () => {
+  const r = await postJson('/api/market/leaders', {});
+  assert.equal(r.status, 405);
+  const r2 = await get('/api/market/nope');
+  assert.equal(r2.status, 404);
 });

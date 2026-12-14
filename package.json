@@ -6,7 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test tests/logic.test.mjs tests/stock-search.test.mjs tests/smoke.test.mjs tests/ratelimit.test.mjs",
+    "test": "node --test tests/logic.test.mjs tests/stock-search.test.mjs tests/smoke.test.mjs tests/ratelimit.test.mjs tests/market-data.test.mjs tests/ledger.test.mjs",
     "test:smoke": "node --test tests/smoke.test.mjs",
     "test:logic": "node --test tests/logic.test.mjs",
     "test:ratelimit": "node --test tests/ratelimit.test.mjs"
