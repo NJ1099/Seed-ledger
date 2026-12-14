@@ -7,7 +7,7 @@
 // 🔴 원칙 둘: 개인 데이터는 여전히 localStorage 에만 있다. 서비스 워커는 그것을 건드리지 않는다.
 
 // 앱 껍데기를 고칠 때마다 이 숫자를 올린다. 안 올리면 사용자가 옛 화면에 갇힌다.
-const VERSION = 'v3';
+const VERSION = 'v4';
 const SHELL = 'seed-shell-' + VERSION;
 
 const SHELL_FILES = [
