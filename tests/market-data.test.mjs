@@ -225,3 +225,57 @@ test('서비스: 업종 페이지를 받으면 주도주·섹터·지도를 같�
   assert.equal(l2.items[0].code, '005930');
   assert.equal(bufferCalls, before);
 });
+
+// ── 종목 상세 차트 시계열 ───────────────────────────────────
+test('야후 v8 chart → OHLCV 와 메타(전일 종가·52주)를 뽑는다', () => {
+  const json = {
+    chart: { result: [{
+      meta: {
+        currency: 'USD', shortName: 'Apple Inc.', regularMarketPrice: 191.5, chartPreviousClose: 189.0,
+        regularMarketDayHigh: 192.1, regularMarketDayLow: 188.4, regularMarketVolume: 51000000,
+        fiftyTwoWeekHigh: 199.6, fiftyTwoWeekLow: 164.1,
+      },
+      timestamp: [1700000000, 1700000300, 1700000600],
+      indicators: { quote: [{
+        open: [189.5, null, 190.8], high: [190.2, null, 191.9], low: [189.1, null, 190.5],
+        close: [190.0, null, 191.5], volume: [1000, null, 2500],
+      }] },
+    }] },
+  };
+  const r = M.parseYahooChartSeries(json);
+  assert.equal(r.points.length, 2, '종가가 빈 봉은 버린다');
+  assert.deepEqual(r.points[0], { t: 1700000000000, o: 189.5, h: 190.2, l: 189.1, c: 190.0, v: 1000 });
+  assert.equal(r.meta.prevClose, 189.0);
+  assert.equal(r.meta.high52, 199.6);
+  assert.equal(r.meta.low52, 164.1);
+  assert.equal(r.meta.volume, 51000000);
+  assert.equal(M.parseYahooChartSeries({}), null);
+});
+
+test('야후: 시·고·저가 없으면 종가로 메우고 고가 ≥ 종가 ≥ 저가를 지킨다', () => {
+  const r = M.parseYahooChartSeries({ chart: { result: [{ meta: {}, timestamp: [1], indicators: { quote: [{ close: [10] }] } }] } });
+  assert.deepEqual(r.points[0], { t: 1000, o: 10, h: 10, l: 10, c: 10, v: 0 });
+});
+
+test('네이버 fchart XML → 일봉 OHLCV (15:30 KST, 오름차순)', () => {
+  const xml = `<?xml version="1.0" encoding="EUC-KR" ?>
+<protocol><chartdata symbol="005930" name="x" count="3" timeframe="day" precision="0" origintime="19900103">
+<item data="20240105|76300|77000|75900|76600|11469102" />
+<item data="20240104|77000|77300|76200|77000|8000000" />
+<item data="20240108|76200|null|null|0|0" />
+</chartdata></protocol>`;
+  const pts = M.parseNaverFchart(xml);
+  assert.equal(pts.length, 2, '종가 0 인 봉은 버린다');
+  assert.equal(pts[0].c, 77000);
+  assert.deepEqual(pts[1], { t: Date.UTC(2024, 0, 5, 6, 30), o: 76300, h: 77000, l: 75900, c: 76600, v: 11469102 });
+  // 15:30 KST 는 한국 날짜로 같은 날이어야 한다
+  assert.equal(new Date(pts[1].t).toLocaleDateString('ko-KR', { timeZone: 'Asia/Seoul' }), '2024. 1. 5.');
+  assert.deepEqual(M.parseNaverFchart(''), []);
+});
+
+test('네이버 fchart 요청값: 분봉 기간은 야후로 넘긴다(null)', () => {
+  assert.equal(M.naverFchartSpec('1d'), null);
+  assert.equal(M.naverFchartSpec('1w'), null);
+  assert.deepEqual(M.naverFchartSpec('3mo'), { timeframe: 'day', count: 66 });
+  assert.equal(M.naverFchartSpec('5y').timeframe, 'week');
+});

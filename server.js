@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');   // DART corpCode.xml / document.xml 이 ZIP 으로 온다
+const { parseYahooChartSeries, parseNaverFchart, naverFchartSpec } = require('./marketData');   // 차트 시계열 파서
 
 // pdfImport 는 pdfjs-dist + @napi-rs/canvas 를 쓰므로 호스트에 네이티브 의존이 필요.
 // 실패해도 나머지 기능은 살리기 위해 try-require.
@@ -182,6 +183,7 @@ const PUBLIC_FILES = new Set([
   // 가계부 · 주식 하위 메뉴
   '/ledger.js',
   '/market.js',
+  '/stockChart.js',     // 종목 상세 차트 (캔들·거래량·이동평균)
 ]);
 const SAFE_TICKER_RE = /^[A-Za-z0-9.^_=-]{1,20}$/;
 
@@ -613,22 +615,15 @@ async function fetchYahooHistory(symbol, interval, range) {
     return { ok: false, error: `yahoo http ${r.status}`, source: 'yahoo' };
   }
   try {
-    const j = JSON.parse(r.body);
-    const res = j?.chart?.result?.[0];
-    if (!res) return { ok: false, error: 'no result' };
-    const ts = res.timestamp || [];
-    const closes = res.indicators?.quote?.[0]?.close || [];
-    const points = [];
-    for (let i = 0; i < ts.length; i++) {
-      const c = closes[i];
-      if (c == null || !isFinite(c)) continue;
-      points.push({ t: ts[i] * 1000, c });
-    }
+    // 종가만이 아니라 시·고·저·거래량까지 넘긴다(캔들·거래량 차트). 예전 클라는 t·c 만 읽으므로 호환된다.
+    const parsed = parseYahooChartSeries(JSON.parse(r.body));
+    if (!parsed) return { ok: false, error: 'no result' };
     return {
       ok: true,
-      points,
-      currency: res.meta?.currency || 'USD',
-      prevClose: res.meta?.chartPreviousClose ?? null,
+      points: parsed.points,
+      currency: parsed.meta.currency || 'USD',
+      prevClose: parsed.meta.prevClose,
+      meta: parsed.meta,
       source: 'yahoo',
     };
   } catch (e) {
@@ -660,15 +655,41 @@ async function fetchUpbitHistory(market, interval, range) {
   }
 }
 
-async function fetchNaverHistory(code, range) {
+// 네이버 fchart — 국내 종목 일·주봉(시고저종·거래량). 네이버 증권 차트와 같은 원천이다.
+async function fetchNaverFchart(code, range) {
+  const spec = naverFchartSpec(range);
+  if (!spec || !/^\d{6}$/.test(code)) return { ok: false, error: 'naver fchart n/a' };
+  const url = `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&timeframe=${spec.timeframe}&count=${spec.count}&requestType=0`;
+  const r = await httpsGet(url, { timeoutMs: 8000, headers: { Referer: 'https://finance.naver.com/' } });
+  if (!r.ok) return { ok: false, error: `naver fchart http ${r.status}` };
+  const points = parseNaverFchart(r.body);
+  if (points.length < 2) return { ok: false, error: 'naver fchart empty' };
+  return { ok: true, points, currency: 'KRW', source: 'naver-fchart' };
+}
+
+async function fetchNaverHistory(code, range, rangeKey) {
+  // 1개월 이상은 네이버 일·주봉이 먼저(네이버 증권과 같은 값). 분봉(1일·1주)과 실패 시는 야후.
+  if (rangeKey && naverFchartSpec(rangeKey)) {
+    const nv = await fetchNaverFchart(code, rangeKey);
+    if (nv.ok) return nv;
+    logLine('warn', 'history.naver.fallback', { code, range: rangeKey, err: nv.error });
+  }
   const sym = /^\d{6}$/.test(code) ? `${code}.KS` : code;
-  const out = await fetchYahooHistory(sym, range.days > 180 ? '1d' : '1d', range.yahooRange);
-  if (out.ok && out.points.length) return { ...out, source: 'yahoo-ks' };
+  const out = await fetchYahooHistory(sym, range.yahooInterval, range.yahooRange);
+  if (out.ok && out.points.length) return { ...out, currency: 'KRW', source: 'yahoo-ks' };
   if (/^\d{6}$/.test(code)) {
-    const out2 = await fetchYahooHistory(`${code}.KQ`, '1d', range.yahooRange);
-    if (out2.ok && out2.points.length) return { ...out2, source: 'yahoo-kq' };
+    const out2 = await fetchYahooHistory(`${code}.KQ`, range.yahooInterval, range.yahooRange);
+    if (out2.ok && out2.points.length) return { ...out2, currency: 'KRW', source: 'yahoo-kq' };
   }
   return out;
+}
+
+// /api/history 응답 캐시. 같은 종목·기간을 여러 사람이(또는 한 사람이 탭을 오가며) 열 때
+// 매번 야후·네이버를 두드리지 않게 한다. 분봉은 짧게, 일봉 이상은 길게.
+const historyCache = new Map();
+const HISTORY_CACHE_MAX = 400;
+function historyTtl(range) {
+  return range === '1d' ? 60 * 1000 : range === '1w' ? 5 * 60 * 1000 : 30 * 60 * 1000;
 }
 
 async function handleHistory(req, res) {
@@ -692,13 +713,16 @@ async function handleHistory(req, res) {
     '5y':  { yahooRange: '5y',   yahooInterval: '1wk', days: 1825 },
   };
   const rg = rangeMap[range] || rangeMap['1mo'];
+  const cacheKey = `${type}|${ticker}|${rangeMap[range] ? range : '1mo'}`;
+  const hit = historyCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < historyTtl(range)) return reply(res, 200, { ...hit.body, cached: true });
 
   let result;
   try {
     if (type === 'stock_us') {
       result = await fetchYahooHistory(ticker.toUpperCase(), rg.yahooInterval, rg.yahooRange);
     } else if (type === 'stock_kr') {
-      result = await fetchNaverHistory(ticker, rg);
+      result = await fetchNaverHistory(ticker, rg, range);
     } else if (type === 'crypto') {
       if (ticker.startsWith('KRW-')) {
         const upInterval = rg.days <= 1 ? '5m' : (rg.days <= 7 ? '1h' : '1d');
@@ -728,13 +752,20 @@ async function handleHistory(req, res) {
   if (!result || !result.ok) {
     return reply(res, 200, { ok: false, error: result?.error || 'no data', ticker, type });
   }
-  reply(res, 200, {
+  const body = {
     ok: true,
     ticker, type, range,
     currency: result.currency || 'USD',
     source: result.source || 'yahoo',
+    prevClose: result.prevClose ?? null,
+    meta: result.meta || null,
     points: result.points || [],
-  });
+  };
+  if (body.points.length) {
+    if (historyCache.size >= HISTORY_CACHE_MAX) historyCache.delete(historyCache.keys().next().value);
+    historyCache.set(cacheKey, { at: Date.now(), body });
+  }
+  reply(res, 200, body);
 }
 
 async function fetchYahoo(symbols) {

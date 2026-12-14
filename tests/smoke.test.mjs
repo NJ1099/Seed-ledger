@@ -75,7 +75,7 @@ test('경로 탈출이 막혀 있다', async () => {
 });
 
 test('화이트리스트에 있는 자산은 정상 서빙된다', async () => {
-  for (const p of ['/', '/index.html', '/app.js', '/styles.css', '/ledger.js', '/market.js']) {
+  for (const p of ['/', '/index.html', '/app.js', '/styles.css', '/ledger.js', '/market.js', '/stockChart.js']) {
     const r = await get(p);
     assert.equal(r.status, 200, `${p} 가 ${r.status} — 화이트리스트(PUBLIC_FILES)에 빠졌을 수 있다`);
   }

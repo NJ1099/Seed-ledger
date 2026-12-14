@@ -4378,3 +4378,231 @@ main {
   .mk-flow-grid { grid-template-columns: 1fr; }
   .mk-status { font-size: 12px; }
 }
+
+/* =========================================================
+   주식 하위 메뉴 v2 — 지수 띠 · 시장 선택 · 스켈레톤 · 종목 상세 시트
+   (네이버 증권 · 야후 파이낸스 화면 구성을 참고)
+   ========================================================= */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* 하위 메뉴를 스크롤해도 위에 붙여 둔다 */
+#panel-stock > .subnav {
+  position: sticky; top: 0; z-index: 20; background: var(--bg);
+  margin: 0 -4px; padding: 8px 4px 12px;
+}
+
+/* 지수 띠 (야후 첫 화면 상단처럼) */
+.mk-strip {
+  display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 12px; margin-bottom: 2px;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch; scroll-snap-type: x proximity;
+}
+.mk-strip::-webkit-scrollbar { display: none; }
+.mk-chip {
+  flex: 0 0 auto; display: grid; grid-template-columns: auto auto; column-gap: 8px; row-gap: 1px; align-items: baseline;
+  background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--r-md);
+  padding: 8px 12px; cursor: pointer; scroll-snap-align: start; box-shadow: var(--shadow-sm);
+  transition: border-color 120ms, transform 120ms;
+}
+.mk-chip:hover { border-color: var(--border-strong); }
+.mk-chip:active { transform: scale(0.98); }
+.mk-chip-l { grid-column: 1 / -1; font-size: 12px; font-weight: 600; color: var(--muted); }
+.mk-chip-v { font-size: 14.5px; font-weight: 800; color: var(--ink); }
+.mk-chip-c { font-size: 12px; font-weight: 700; }
+.mk-chip-c.up, .mk-breadth-n.up, .mk-sub .up { color: var(--up); }
+.mk-chip-c.down, .mk-sub .down { color: var(--down); }
+.mk-chip-c.flat { color: var(--muted); }
+
+.mk-top { flex-wrap: wrap; }
+.mk-top-r { display: flex; align-items: center; gap: 8px; }
+.mk-top-r .mk-seg { margin-bottom: 0; }
+.mk-sep { color: var(--ink-4); margin: 0 2px; }
+.mk-updated { margin-left: 8px; font-weight: 500; color: var(--muted); font-size: 12px; }
+.mk-refresh {
+  width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface);
+  color: var(--ink-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.mk-refresh:hover { background: var(--surface-2); }
+.mk-refresh.spinning svg { animation: mk-spin 0.9s linear infinite; }
+@keyframes mk-spin { to { transform: rotate(360deg); } }
+.mk-flag {
+  font-size: 10.5px; font-weight: 800; letter-spacing: .02em; color: var(--ink-2);
+  background: var(--surface-3); border-radius: 4px; padding: 2px 5px; margin-right: 6px;
+}
+.mk-strong { color: var(--ink-2); font-weight: 700; }
+
+/* 등락 알약 (토스·네이버 목록처럼) */
+.mk-pill {
+  display: inline-block; min-width: 68px; text-align: center; margin-top: 4px;
+  font-size: 13px; font-weight: 700; padding: 4px 8px; border-radius: var(--r-sm);
+}
+.mk-pill.up { background: var(--up-soft); color: var(--up); }
+.mk-pill.down { background: var(--down-soft); color: var(--down); }
+.mk-pill.flat { background: var(--surface-2); color: var(--muted); }
+.mk-pill.big { font-size: 14.5px; min-width: 76px; padding: 6px 10px; }
+.mk-chev { color: var(--ink-4); font-size: 20px; line-height: 1; align-self: center; margin-left: 2px; }
+.mk-row.mk-click { padding-left: 6px; padding-right: 6px; border-radius: var(--r-sm); transition: background-color 120ms; }
+.mk-click:focus-visible, .mk-chip:focus-visible, .mk-tm-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mk-subrow.mk-click:hover { background: var(--surface-3); }
+.mk-valbar.thin { height: 3px; margin-top: 8px; opacity: .8; }
+
+/* 업종 등락 종목 수 막대 */
+.mk-breadth { display: flex; height: 5px; border-radius: 3px; overflow: hidden; background: var(--surface-3); margin-top: 7px; }
+.mk-breadth .up { background: var(--up); opacity: .75; }
+.mk-breadth .down { background: var(--down); opacity: .75; margin-left: auto; }
+
+/* 수급 막대 */
+.mk-flow-row { position: relative; }
+.mk-flowbar { position: absolute; left: 0; bottom: 0; height: 2px; border-radius: 2px; opacity: .55; }
+.mk-flowbar.up { background: var(--up); }
+.mk-flowbar.down { background: var(--down); }
+.mk-note { background: var(--surface-2); border-radius: var(--r-sm); padding: 8px 10px; color: var(--ink-2); margin-bottom: 10px; }
+
+/* 시장종합 카드 */
+.mk-ov-head { border-radius: var(--r-sm); margin: -4px -4px 4px; padding: 4px; }
+.mk-ov-head:hover { background: var(--surface-3); }
+.mk-ov-label { display: flex; align-items: center; justify-content: space-between; }
+.mk-ov-chart { position: relative; }
+
+/* 증시지도 범례 */
+.mk-map-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.mk-map-foot .mk-src { margin-top: 0; }
+.mk-legend { display: inline-flex; border-radius: 4px; overflow: hidden; }
+.mk-legend span { font-size: 10.5px; font-weight: 700; color: #fff; padding: 2px 6px; }
+.mk-tm-cell { cursor: pointer; transition: filter 100ms; }
+.mk-tm-cell:hover { filter: brightness(1.12); z-index: 1; outline: 2px solid rgba(255,255,255,.8); }
+
+/* 에러 · 다시 시도 */
+.mk-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.mk-retry {
+  border: 1px solid var(--border); background: var(--surface); color: var(--ink-2); font-weight: 600; font-size: 12.5px;
+  padding: 6px 12px; border-radius: var(--r-pill); cursor: pointer;
+}
+.mk-news-cols.one { grid-template-columns: 1fr; }
+
+/* 스켈레톤 */
+.mk-skel-row { display: flex; align-items: center; gap: 10px; padding: 12px 2px; border-bottom: 1px solid var(--border-soft); }
+.mk-skel-row i, .mk-skel-row b, .mk-skel-row em {
+  display: block; border-radius: 6px;
+  background: linear-gradient(90deg, var(--surface-3) 0%, #F7F8FA 50%, var(--surface-3) 100%);
+  background-size: 200% 100%; animation: mk-shimmer 1.2s ease-in-out infinite;
+}
+.mk-skel-row i { width: 18px; height: 16px; }
+.mk-skel-row span { flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.mk-skel-row b { height: 13px; width: 55%; }
+.mk-skel-row b + b { width: 35%; height: 10px; }
+.mk-skel-row em { width: 64px; height: 26px; }
+@keyframes mk-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .mk-skel-row i, .mk-skel-row b, .mk-skel-row em, .mk-refresh.spinning svg { animation: none; }
+}
+
+/* ---------- 차트 (stockChart.js) ---------- */
+.sc-wrap { position: relative; width: 100%; user-select: none; -webkit-user-select: none; }
+.sc-wrap canvas { position: absolute; left: 0; top: 0; display: block; }
+.sc-over { touch-action: pan-y; cursor: crosshair; outline: none; }
+.sc-over:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); border-radius: 6px; }
+.sc-tip {
+  position: absolute; z-index: 2; pointer-events: none; min-width: 128px;
+  background: rgba(255,255,255,0.96); border: 1px solid var(--border); border-radius: var(--r-sm);
+  box-shadow: var(--shadow-md); padding: 7px 9px; font-size: 11.5px; color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.sc-tip-t { font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+.sc-tip-r { display: flex; justify-content: space-between; gap: 12px; line-height: 1.55; }
+.sc-tip-r span { color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+.sc-tip-r i { width: 8px; height: 2px; border-radius: 1px; display: inline-block; }
+.sc-tip-r b { font-weight: 700; color: var(--ink); }
+.sc-tip-r b.up { color: var(--up); }
+.sc-tip-r b.down { color: var(--down); }
+
+/* ---------- 종목 상세 시트 ---------- */
+html.sd-open, html.sd-open body { overflow: hidden; }
+.sd-root { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; }
+.sd-root[hidden] { display: none; }
+.sd-backdrop { position: absolute; inset: 0; background: rgba(17, 24, 39, 0.45); opacity: 0; transition: opacity 200ms ease; }
+.sd-sheet {
+  position: relative; width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto;
+  background: var(--surface); border-radius: var(--r-xl); box-shadow: var(--shadow-lg);
+  padding: 18px 20px 20px; opacity: 0; transform: translateY(12px) scale(0.98);
+  transition: opacity 200ms ease, transform 220ms cubic-bezier(.2,.8,.2,1);
+  overscroll-behavior: contain;
+}
+.sd-root.open .sd-backdrop { opacity: 1; }
+.sd-root.open .sd-sheet { opacity: 1; transform: none; }
+.sd-grip { display: none; }
+.sd-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.sd-name { font-size: 19px; font-weight: 800; color: var(--ink); line-height: 1.3; }
+.sd-code { margin-top: 2px; }
+.sd-x {
+  flex: 0 0 auto; width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--surface-2);
+  color: var(--ink-2); font-size: 15px; cursor: pointer;
+}
+.sd-x:hover { background: var(--surface-3); }
+.sd-quote { margin: 10px 0 12px; min-height: 64px; }
+.sd-price { font-size: 30px; font-weight: 800; color: var(--ink); letter-spacing: -0.02em; line-height: 1.15; }
+.sd-unit { font-size: 18px; font-weight: 700; margin-left: 2px; color: var(--ink-2); }
+.sd-unit.pre { margin: 0 2px 0 0; }
+.sd-chg { font-size: 15px; font-weight: 700; margin-top: 3px; }
+.sd-chg .up { color: var(--up); }
+.sd-chg .down { color: var(--down); }
+.sd-chg .flat { color: var(--muted); }
+.sd-when { margin-top: 2px; min-height: 16px; }
+.sd-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sd-toolbar .mk-seg { margin-bottom: 0; }
+.sd-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 10px 0 4px; min-height: 16px; color: var(--ink-2); }
+@media (max-width: 640px) { .sd-legend:empty { min-height: 0; margin: 4px 0 0; } }
+.sd-ma { display: inline-flex; align-items: center; gap: 5px; }
+.sd-ma i { width: 12px; height: 2px; border-radius: 1px; display: inline-block; }
+.sd-chart { margin-top: 4px; }
+.sd-src { margin-top: 6px; text-align: right; }
+.sd-stats { margin-top: 14px; }
+.sd-stats-h { font-size: 14px; font-weight: 700; color: var(--ink); margin-bottom: 8px; }
+.sd-grid { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--border-soft); border-radius: var(--r-md); overflow: hidden; }
+.sd-stat {
+  background: var(--surface); padding: 9px 12px; display: flex; flex-direction: column; gap: 2px;
+  border-right: 1px solid var(--border-soft); border-bottom: 1px solid var(--border-soft); margin: 0 -1px -1px 0;
+}
+.sd-stat span { font-size: 12px; color: var(--muted); }
+.sd-stat b { font-size: 14px; font-weight: 700; color: var(--ink); }
+.sd-stat b.up { color: var(--up); }
+.sd-stat b.down { color: var(--down); }
+.sd-extra { margin-top: 14px; }
+.sd-extra:empty { display: none; }
+.sd-extra-loading { padding: 8px 0; }
+.sd-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.sd-link {
+  display: inline-flex; align-items: center; gap: 4px; padding: 8px 14px; border-radius: var(--r-pill);
+  background: var(--surface-2); color: var(--ink-2); font-size: 13px; font-weight: 600; text-decoration: none;
+}
+.sd-link:hover { background: var(--accent-soft); color: var(--accent-ink); }
+
+@media (max-width: 640px) {
+  .sd-root { align-items: flex-end; }
+  .sd-sheet {
+    width: 100vw; max-height: 92vh; border-radius: var(--r-xl) var(--r-xl) 0 0;
+    padding: 8px 16px calc(20px + env(safe-area-inset-bottom)); transform: translateY(100%);
+  }
+  .sd-root.open .sd-sheet { transform: none; }
+  .sd-grip { display: block; width: 40px; height: 5px; border-radius: 3px; background: var(--ink-5); margin: 2px auto 10px; }
+  .sd-price { font-size: 26px; }
+  .sd-grid { grid-template-columns: repeat(2, 1fr); }
+  .sd-toolbar { flex-direction: column; align-items: stretch; }
+  .sd-ranges { display: flex; }
+  .sd-ranges button { flex: 1; padding: 6px 0; }
+  .sd-modes { align-self: flex-end; }
+  .mk-top-r { width: 100%; justify-content: space-between; }
+  .mk-updated { display: block; margin: 2px 0 0; width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sd-sheet, .sd-backdrop { transition: none; }
+}
+
+/* 대시보드 종목 검색 차트 — 라인/캔들 · 크게 보기 */
+.scp-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.scp-expand {
+  border: 1px solid var(--border); background: var(--surface); color: var(--ink-2); font-size: 12.5px; font-weight: 600;
+  padding: 5px 12px; border-radius: var(--r-pill); cursor: pointer;
+}
+.scp-expand:hover { background: var(--surface-2); }
+.scp-mode-sep { width: 1px; align-self: stretch; background: var(--border); margin: 2px 4px; }
+.scp-sc { padding: 4px 2px 0; }

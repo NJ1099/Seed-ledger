@@ -6898,27 +6898,77 @@ function cssEsc(s) {
 // ---------- 종목 검색 인라인 차트 ----------
 // 검색 결과를 고르면 검색창 아래에 그 종목의 가격 차트를 즉시 렌더한다.
 // /api/history + 공용 drawPriceChart 를 재사용(모달과 동일 데이터 경로). 모달 chartState 와는 분리.
-const inlineChart = { type: null, code: null, name: null, market: null, range: '1mo', points: [], currency: 'KRW' };
+const inlineChart = { type: null, code: null, name: null, market: null, range: '1mo', mode: 'line', points: [], currency: 'KRW', prevClose: null, view: null };
+
+// stockChart.js(SeedChart) 가 있으면 캔들·거래량·이동평균·십자선 차트, 없으면 예전 drawPriceChart.
+function inlineChartView() {
+  if (inlineChart.view || !window.SeedChart) return inlineChart.view;
+  const wrap = document.querySelector('#stock-chart-panel .scp-chart-wrap');
+  if (!wrap) return null;
+  const old = document.getElementById('inline-chart');
+  if (old) { old.hidden = true; old.style.display = 'none'; }   // CSS 의 display:block 이 hidden 을 이긴다
+  const box = document.createElement('div');
+  box.className = 'scp-sc';
+  wrap.appendChild(box);
+  inlineChart.view = window.SeedChart.create(box, {
+    height: 280,
+    onHover(info) { updateInlineMeta(info); },
+  });
+  return inlineChart.view;
+}
+
+function paintInlineChart() {
+  const view = inlineChartView();
+  if (!view) {
+    drawPriceChart(document.getElementById('inline-chart'), inlineChart.points, {
+      currency: inlineChart.currency, range: inlineChart.range, height: 260,
+    });
+    return;
+  }
+  if (!inlineChart.points.length) { view.clear('데이터 없음'); return; }
+  const daily = !['1d', '1w'].includes(inlineChart.range);
+  view.set({
+    points: inlineChart.points, mode: inlineChart.mode, range: inlineChart.range,
+    prevClose: inlineChart.range === '1d' ? inlineChart.prevClose : null,
+    currency: inlineChart.currency, ma: daily ? (inlineChart.range === '5y' ? [20, 60] : [5, 20, 60]) : [],
+  });
+}
 
 function setupInlineStockChart() {
   const ranges = document.getElementById('scp-ranges');
   if (!ranges) return;
   ranges.addEventListener('click', (e) => {
+    const m = e.target.closest('[data-mode]');
+    if (m) {
+      inlineChart.mode = m.getAttribute('data-mode');
+      $$('#scp-ranges [data-mode]').forEach(c => {
+        const on = c === m;
+        c.classList.toggle('active', on);
+        c.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      paintInlineChart();
+      return;
+    }
     const b = e.target.closest('[data-range]');
     if (!b) return;
-    $$('#scp-ranges .chip').forEach(c => c.classList.remove('active'));
+    $$('#scp-ranges [data-range]').forEach(c => c.classList.remove('active'));
     b.classList.add('active');
     inlineChart.range = b.getAttribute('data-range');
     loadInlineHistory();
   });
-  // 뷰포트 폭 변화 시 현재 종목 차트만 재렌더(반응형).
+  // 같은 종목을 큰 상세 시트(시세 요약·투자지표 포함)로 연다.
+  const expand = document.getElementById('scp-expand');
+  if (expand) expand.addEventListener('click', () => {
+    if (!inlineChart.code || !window.SeedMarket || !window.SeedMarket.openDetail) return;
+    window.SeedMarket.openDetail({
+      type: inlineChart.type, ticker: inlineChart.code, name: inlineChart.name, market: inlineChart.market, price: '', pct: '',
+    });
+  });
+  // 뷰포트 폭 변화 시 현재 종목 차트만 재렌더(반응형). SeedChart 는 스스로 크기를 맞춘다.
   window.addEventListener('resize', () => {
+    if (inlineChart.view) return;
     const panel = document.getElementById('stock-chart-panel');
-    if (panel && !panel.classList.contains('hidden') && inlineChart.points.length) {
-      drawPriceChart(document.getElementById('inline-chart'), inlineChart.points, {
-        currency: inlineChart.currency, range: inlineChart.range, height: 260,
-      });
-    }
+    if (panel && !panel.classList.contains('hidden') && inlineChart.points.length) paintInlineChart();
   });
 }
 
@@ -6939,7 +6989,7 @@ function renderInlineStockChart({ type, code, name, market }) {
     if (url) { naverEl.href = url; naverEl.style.display = ''; }
     else naverEl.style.display = 'none';
   }
-  $$('#scp-ranges .chip').forEach(c => c.classList.toggle('active', c.getAttribute('data-range') === '1mo'));
+  $$('#scp-ranges [data-range]').forEach(c => c.classList.toggle('active', c.getAttribute('data-range') === '1mo'));
   if (panel) panel.classList.remove('hidden');
   loadInlineHistory();
   loadStockDetail(code, type);
@@ -7177,33 +7227,47 @@ async function loadInlineHistory() {
   if (metaEl) metaEl.textContent = '로딩중…';
   try {
     const r = await apiGet(`${API.history}?type=${encodeURIComponent(type)}&ticker=${encodeURIComponent(code)}&range=${range}`);
+    // 기간을 빠르게 바꾸면 늦게 온 옛 응답이 새 차트를 덮는다 — 지금 고른 것만 그린다.
+    if (inlineChart.code !== code || inlineChart.range !== range) return;
     if (!r.ok) {
       inlineChart.points = [];
       if (metaEl) metaEl.textContent = '데이터 없음: ' + (r.error || '알 수 없음');
-      drawPriceChart(canvas, [], { currency: 'KRW', range, height: 260 });
+      paintInlineChart();
       return;
     }
     inlineChart.points = r.points || [];
     inlineChart.currency = r.currency || 'KRW';
+    inlineChart.prevClose = r.prevClose ?? (r.meta && r.meta.prevClose) ?? null;
     updateInlineMeta();
-    drawPriceChart(canvas, inlineChart.points, { currency: inlineChart.currency, range, height: 260 });
+    paintInlineChart();
   } catch (e) {
     if (metaEl) metaEl.textContent = '오류: ' + e.message;
   }
 }
 
-function updateInlineMeta() {
+function updateInlineMeta(hover) {
   const p = inlineChart.points;
   const metaEl = document.getElementById('scp-meta');
   if (!metaEl) return;
   if (!p.length) { metaEl.textContent = '—'; return; }
-  const first = p[0].c, last = p[p.length - 1].c;
+  const isUSDh = inlineChart.currency === 'USD';
+  const fmtH = (v) => isUSDh ? '$' + v.toFixed(2) : '₩' + Math.round(v).toLocaleString('ko-KR');
+  if (hover && hover.point) {
+    // 차트 위를 가리키는 동안은 그 시점 값을 보여 준다(야후식).
+    const pctH = hover.changePctFromBase;
+    const clsH = pctH >= 0 ? 'delta-up' : 'delta-down';
+    metaEl.innerHTML = `${esc(hover.timeLabel)} · ${fmtH(hover.point.c)}` +
+      (pctH != null ? ` · <span class="${clsH}">${pctH >= 0 ? '+' : ''}${pctH.toFixed(2)}%</span>` : '');
+    return;
+  }
+  const first = (inlineChart.range === '1d' && inlineChart.prevClose) ? inlineChart.prevClose : p[0].c;
+  const last = p[p.length - 1].c;
   const change = last - first;
   const pct = first !== 0 ? (change / first) * 100 : 0;
   const isUSD = inlineChart.currency === 'USD';
   const fmtPrice = (v) => isUSD ? '$' + v.toFixed(2) : '₩' + Math.round(v).toLocaleString('ko-KR');
   const cls = change >= 0 ? 'delta-up' : 'delta-down';
-  metaEl.innerHTML = `현재 ${fmtPrice(last)} · 기간 시작 ${fmtPrice(first)} · <span class="${cls}">${change >= 0 ? '+' : ''}${fmtPrice(change)} (${change >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+  metaEl.innerHTML = `현재 ${fmtPrice(last)} · ${inlineChart.range === '1d' && inlineChart.prevClose ? '전일 종가' : '기간 시작'} ${fmtPrice(first)} · <span class="${cls}">${change >= 0 ? '+' : ''}${fmtPrice(change)} (${change >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
 }
 
 async function loadNews() {
@@ -8507,6 +8571,10 @@ window.SeedBridge = {
   getTransactions: () => state.transactions,
   setTransactions: (arr) => { state.transactions = Array.isArray(arr) ? arr : []; },
   notifyDataChanged: () => { try { notifyDataChanged(); } catch (e) { /* 동기화 실패는 무시 */ } },
+  // 주식 하위 메뉴(market.js)의 종목 상세 시트가 '종목 한눈에 보기' 를 같은 모양으로 그리게 한다.
+  renderStockDetail: (box, d, news) => renderStockDetail(box, d, news),
+  // 테스트·디버그용: 대시보드 검색 차트를 코드로 연다.
+  openInlineStockChart: (it) => renderInlineStockChart(it),
 };
 
 window.addEventListener('DOMContentLoaded', boot);

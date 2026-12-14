@@ -629,7 +629,10 @@
       <div class="stock-chart-panel hidden" id="stock-chart-panel">
         <div class="scp-head">
           <div class="scp-title" id="scp-title">—</div>
-          <a class="scp-naver" id="scp-naver" href="#" target="_blank" rel="noopener noreferrer">네이버 증권에서 보기 →</a>
+          <div class="scp-actions">
+            <button type="button" class="scp-expand" id="scp-expand">크게 보기</button>
+            <a class="scp-naver" id="scp-naver" href="#" target="_blank" rel="noopener noreferrer">네이버 증권에서 보기 →</a>
+          </div>
         </div>
         <div class="chart-ranges" id="scp-ranges">
           <button class="chip" data-range="1d">1일</button>
@@ -639,6 +642,9 @@
           <button class="chip" data-range="6mo">6개월</button>
           <button class="chip" data-range="1y">1년</button>
           <button class="chip" data-range="5y">5년</button>
+          <span class="scp-mode-sep" aria-hidden="true"></span>
+          <button class="chip active" data-mode="line" aria-pressed="true">라인</button>
+          <button class="chip" data-mode="candle" aria-pressed="false">캔들</button>
         </div>
         <div class="scp-meta" id="scp-meta">—</div>
         <div class="scp-chart-wrap"><canvas id="inline-chart"></canvas></div>
@@ -1171,8 +1177,9 @@
 </nav>
 
 <!-- defer 를 붙여야 파싱을 막지 않는다. app.js 도 defer 라 실행 순서(Chart -> app)는 그대로 유지된다. -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/stockChart.js@4.4.1/dist/chart.umd.min.js" defer></script>
 <script src="/ledger.js" defer></script>
+<script src="/stockChart.js" defer></script>
 <script src="/market.js" defer></script>
 <script src="/app.js" defer></script>
 

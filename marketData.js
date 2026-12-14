@@ -327,6 +327,82 @@ function parseYahooChartMeta(symbol, json) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 차트 시계열 (종목 상세 차트용)
+// ---------------------------------------------------------------------------
+
+// 야후 v8 chart → OHLCV 시계열 + 메타(전일 종가·52주 범위 등).
+// 종가가 빈 봉(장중 빈칸)은 버린다. 시·고·저가 비면 종가로 메운다(라인 차트는 종가만 쓴다).
+function parseYahooChartSeries(json) {
+  const res = json && json.chart && json.chart.result && json.chart.result[0];
+  if (!res) return null;
+  const ts = res.timestamp || [];
+  const q = (res.indicators && res.indicators.quote && res.indicators.quote[0]) || {};
+  const points = [];
+  for (let i = 0; i < ts.length; i++) {
+    const c = num(q.close && q.close[i]);
+    if (c == null) continue;
+    const o = num(q.open && q.open[i]), h = num(q.high && q.high[i]), l = num(q.low && q.low[i]);
+    const v = num(q.volume && q.volume[i]);
+    points.push({
+      t: ts[i] * 1000,
+      o: o ?? c,
+      h: Math.max(h ?? c, c, o ?? c),
+      l: Math.min(l ?? c, c, o ?? c),
+      c,
+      v: v ?? 0,
+    });
+  }
+  const m = res.meta || {};
+  return {
+    points,
+    meta: {
+      currency: m.currency || null,
+      name: m.shortName || m.longName || null,
+      exchange: m.fullExchangeName || m.exchangeName || null,
+      price: num(m.regularMarketPrice),
+      prevClose: num(m.chartPreviousClose ?? m.previousClose),
+      dayHigh: num(m.regularMarketDayHigh),
+      dayLow: num(m.regularMarketDayLow),
+      volume: num(m.regularMarketVolume),
+      high52: num(m.fiftyTwoWeekHigh),
+      low52: num(m.fiftyTwoWeekLow),
+    },
+  };
+}
+
+// 네이버 fchart (sise.nhn) XML → 일·주·월봉 OHLCV.
+//   <item data="20240105|76300|77000|75900|76600|11469102" />  = 날짜|시가|고가|저가|종가|거래량
+// 시각은 한국 장 마감(15:30 KST)으로 둔다 — 날짜만 있는 봉을 UTC 자정으로 두면 하루 밀려 보인다.
+function parseNaverFchart(text) {
+  const out = [];
+  const re = /<item\s+data="([^"]+)"/g;
+  let m;
+  while ((m = re.exec(String(text || '')))) {
+    const f = m[1].split('|');
+    if (f.length < 6 || !/^\d{8}$/.test(f[0])) continue;
+    const [o, h, l, c, v] = f.slice(1, 6).map(x => (x === 'null' ? null : num(x)));
+    if (c == null || c <= 0) continue;
+    const y = +f[0].slice(0, 4), mo = +f[0].slice(4, 6), d = +f[0].slice(6, 8);
+    out.push({
+      t: Date.UTC(y, mo - 1, d, 6, 30),   // 15:30 KST
+      o: o || c, h: Math.max(h || c, c), l: Math.min(l || c, c), c, v: v || 0,
+    });
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+
+// 기간 → 네이버 fchart 요청값. 1일·1주는 분봉이 필요해 네이버 대신 야후를 쓴다(null).
+function naverFchartSpec(range) {
+  return ({
+    '1mo': { timeframe: 'day', count: 24 },
+    '3mo': { timeframe: 'day', count: 66 },
+    '6mo': { timeframe: 'day', count: 128 },
+    '1y':  { timeframe: 'day', count: 250 },
+    '5y':  { timeframe: 'week', count: 262 },
+  })[range] || null;
+}
+
 function withValue(q) {
   return { ...q, tradingValue: (q.price != null && q.volume != null) ? q.price * q.volume : null };
 }
@@ -639,7 +715,8 @@ module.exports = {
   stripTags, num, pct, marketStatus,
   parseUpjongList, parseUpjongDetail, parseDealRank, parseNaverMarketValue,
   buildKrUniverse, krLeaders, krSectorsPayload, buildTreemapGroups, sortSectors,
-  parseYahooQuotes, parseYahooScreener, parseYahooChartMeta, usLeaders, usSectorsPayload, usVolumeSurge,
+  parseYahooQuotes, parseYahooScreener, parseYahooChartMeta, usLeaders,
+  parseYahooChartSeries, parseNaverFchart, naverFchartSpec, usSectorsPayload, usVolumeSurge,
   US_SECTORS, OVERVIEW, NEWS_QUERY,
   createMarketService,
 };
