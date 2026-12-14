@@ -772,7 +772,7 @@ function autoMapAssetColumns(headers, kind) {
 }
 
 function normHeader(s) {
-  return String(s || '').replace(/\s+/g,'').replace(/["'()\[\]]/g,'').toLowerCase();
+  return String(s ?? '').replace(/\s+/g,'').replace(/["'()\[\]]/g,'').toLowerCase();
 }
 
 function scoreHeader(h, kind) {
@@ -874,6 +874,8 @@ function loadXlsx() {
   _xlsxPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+    s.integrity = 'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw';
+    s.crossOrigin = 'anonymous';
     s.onload = () => resolve(window.XLSX);
     s.onerror = () => { _xlsxPromise = null; reject(new Error('XLSX 라이브러리 로드 실패 (인터넷 확인)')); };
     document.head.appendChild(s);
@@ -889,6 +891,8 @@ function loadPdfjs() {
   _pdfjsPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
+    s.integrity = 'sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e';
+    s.crossOrigin = 'anonymous';
     s.onload = () => {
       try {
         window.pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -3918,7 +3922,7 @@ function setupSubTabs() {
 }
 
 function esc(s) {
-  return String(s || '').replace(/[&<>"']/g, (ch) => ({
+  return String(s ?? '').replace(/[&<>"']/g, (ch) => ({
     '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
   }[ch]));
 }
@@ -7075,7 +7079,7 @@ async function fillSearchPrices(results) {
 
 function cssEsc(s) {
   // querySelector data-attribute 값 escape.
-  return String(s || '').replace(/["\\]/g, '\\$&');
+  return String(s ?? '').replace(/["\\]/g, '\\$&');
 }
 
 // ---------- 종목 검색 인라인 차트 ----------
@@ -8693,4 +8697,13 @@ window.SeedBridge = {
 };
 
 window.addEventListener('DOMContentLoaded', boot);
+
+// 서비스 워커 등록. 실패해도 앱은 그대로 동작해야 하므로 조용히 넘어간다.
+// localhost 와 https 에서만 등록된다(브라우저 정책).
+// 인라인 스크립트로 두면 CSP script-src 에 'unsafe-inline' 이 필요해져서 여기로 옮겼다.
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => { /* 설치 안 돼도 그냥 웹으로 쓴다 */ });
+  });
+}
 })();

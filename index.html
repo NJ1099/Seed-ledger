@@ -17,7 +17,7 @@
 <meta name="apple-mobile-web-app-title" content="자산" />
 
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" integrity="sha384-f9iEnfDmuRSuBrXQjpPibejnfJMrZ2yI+715EjxlzBsPFIpaD1NxMh1MIzthxtCh" crossorigin="anonymous" />
 <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -1179,20 +1179,11 @@
 </nav>
 
 <!-- defer 를 붙여야 파싱을 막지 않는다. app.js 도 defer 라 실행 순서(Chart -> app)는 그대로 유지된다. -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" integrity="sha384-9nhczxUqK87bcKHh20fSQcTGD4qq5GhayNYSYWqwBkINBhOfQLg/P5HG5lF1urn4" crossorigin="anonymous" defer></script>
 <script src="/ledger.js" defer></script>
 <script src="/market.js" defer></script>
 <script src="/app.js" defer></script>
 
-<!-- 서비스 워커 등록. 실패해도 앱은 그대로 동작해야 하므로 조용히 넘어간다.
-     localhost 와 https 에서만 등록된다(브라우저 정책). -->
-<script>
-(function () {
-  if (!('serviceWorker' in navigator)) return;
-  window.addEventListener('load', function () {
-    navigator.serviceWorker.register('/sw.js').catch(function () { /* 설치 안 돼도 그냥 웹으로 쓴다 */ });
-  });
-})();
-</script>
+<!-- 서비스 워커 등록은 app.js 끝에서 한다. 인라인 스크립트를 두면 CSP script-src 에 unsafe-inline 이 필요해진다. -->
 </body>
 </html>

@@ -185,6 +185,43 @@ const PUBLIC_FILES = new Set([
 ]);
 const SAFE_TICKER_RE = /^[A-Za-z0-9.^_=-]{1,20}$/;
 
+// 모든 응답에 붙는 보안 헤더. 자산 장부·증권사 키·admin 토큰이 localStorage 에 있어
+// XSS 한 번이 곧 전 재산 정보 노출이다. CSP 로 스크립트 출처를 자기 자신과
+// jsDelivr(Chart.js·SheetJS·pdf.js·Pretendard) 로만 좁힌다.
+// - script-src 에 'unsafe-inline' 없음: 인라인 스크립트/핸들러를 쓰지 않는다.
+// - style-src 'unsafe-inline': JS 템플릿이 style="..." 속성을 만든다(스타일 주입은
+//   스크립트 실행으로 이어지지 않으므로 허용하되, 제거는 후속 과제).
+// - worker-src blob: pdf.js 가 교차 출처 워커를 blob 래퍼로 띄운다.
+// - img-src *.pstatic.net: 네이버 종목 로고(itemLogoPngUrl) 출처.
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' https://cdn.jsdelivr.net",
+  "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'",
+  "font-src 'self' https://cdn.jsdelivr.net data:",
+  "img-src 'self' data: https://*.pstatic.net",
+  "connect-src 'self'",
+  "worker-src 'self' blob: https://cdn.jsdelivr.net",
+  "manifest-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': CONTENT_SECURITY_POLICY,
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
+
+function applySecurityHeaders(res) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
 // ---------- 이벤트 스키마 (읽기 전용이지만 응답 정규화용) ----------
 function inferCategory(e) {
   if (typeof e.tag === 'string' && /실적|earnings/i.test(e.tag)) return 'earnings';
@@ -4283,6 +4320,7 @@ async function handleKrxAuthCheck(req, res) {
 }
 
 const server = http.createServer(async (req, res) => {
+  applySecurityHeaders(res);
   try {
     const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
 
