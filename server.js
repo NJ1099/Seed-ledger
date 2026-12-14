@@ -179,6 +179,9 @@ const PUBLIC_FILES = new Set([
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/icons/icon-maskable-512.png',
+  // 가계부 · 주식 하위 메뉴
+  '/ledger.js',
+  '/market.js',
 ]);
 const SAFE_TICKER_RE = /^[A-Za-z0-9.^_=-]{1,20}$/;
 
@@ -2643,6 +2646,61 @@ async function fetchStockNews(limit, query) {
   return [];
 }
 
+// ---------- 주식 하위 메뉴 (주도주 · 주도섹터 · 시장종합 · 증시지도 · 수급 · 뉴스) ----------
+// 파서와 집계는 marketData.js 에 있다. 여기서는 http 헬퍼를 넘겨 주고 라우팅만 한다.
+const { createMarketService } = require('./marketData');
+const marketService = createMarketService({
+  httpsGet,
+  httpsGetBuffer,
+  fetchYahoo,
+  getYahooSession,
+  logLine,
+  browserUA: BROWSER_UA,
+  // 국장/미장 뉴스를 나눠 보여야 하므로 검색어가 반영되는 경로를 먼저 쓴다.
+  //   네이버 검색 API 키가 있으면 그것(fetchStockNews 가 키 있을 때 검색어를 쓴다),
+  //   없으면 Google 뉴스 RSS 검색 → 그래도 비면 네이버 금융 주요뉴스.
+  fetchNews: async (query, limit) => {
+    if (process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET) {
+      const out = await fetchStockNews(limit, query);
+      if (out.length) return out;
+    }
+    const g = await fetchGoogleNewsRss(query, limit);
+    if (g && g.length) return sortNewsByPublishedDesc(g);
+    return fetchStockNews(limit, query);
+  },
+});
+
+async function handleMarket(req, res, urlPath) {
+  if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
+  const ip = clientIp(req);
+  if (rateLimited('market', ip, 90)) return replyRateLimited(res);
+  const url = new URL(req.url, 'http://x');
+  const mkt = url.searchParams.get('mkt') === 'us' ? 'us' : 'kr';
+  // 새로고침(force)은 원본을 다시 긁으므로 따로 더 빡빡하게 막는다.
+  const force = url.searchParams.get('force') === '1' && !rateLimited('market-force', ip, 6);
+  const sort = url.searchParams.get('sort') === 'value' ? 'value' : 'change';
+  const name = urlPath.slice('/api/market/'.length);
+  let data;
+  try {
+    if (name === 'status') data = { ok: true, ...marketService.status() };
+    else if (name === 'leaders') data = await marketService.leaders(mkt, force);
+    else if (name === 'sectors') data = await marketService.sectors(mkt, sort, force);
+    else if (name === 'overview') data = await marketService.overview(mkt);
+    else if (name === 'map') data = await marketService.map(mkt, force);
+    else if (name === 'flows') data = await marketService.flows(mkt, force);
+    else if (name === 'news') data = await marketService.news(mkt);
+    else return reply(res, 404, { ok: false, error: 'unknown market endpoint' });
+  } catch (e) {
+    logLine('error', 'market.fail', { name, mkt, err: String(e) });
+    return reply(res, 500, { ok: false, error: 'internal error' });
+  }
+  if (!data || !data.ok) {
+    logLine('warn', 'market.empty', { name, mkt, err: data && data.error });
+    return reply(res, 200, { ok: false, error: (data && data.error) || 'no data', mkt, status: marketService.status() });
+  }
+  reply(res, 200, { ...data, mkt, status: marketService.status(), ts: nowKST() });
+}
+
 async function handleStockNews(req, res) {
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   // 캐시 키가 `__news:{q}` — 검색과 같은 우회 경로다.
@@ -4243,6 +4301,7 @@ const server = http.createServer(async (req, res) => {
 
     // 주식 탭
     if (urlPath === '/api/indices')       return await handleIndices(req, res);
+    if (urlPath.startsWith('/api/market/')) return await handleMarket(req, res, urlPath);
     if (urlPath === '/api/stock-movers')  return await handleStockMovers(req, res);
     if (urlPath === '/api/stock-search')  return await handleStockSearch(req, res);
     if (urlPath === '/api/stock-news')    return await handleStockNews(req, res);

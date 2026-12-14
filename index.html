@@ -359,6 +359,14 @@
 
   <!-- =================== 소비 탭 =================== -->
   <section class="panel hidden" id="panel-spend">
+    <!-- 소비 하위 메뉴: 가계부(ledger.js) / 거래 내역(기존 화면) -->
+    <div class="subnav" role="tablist" aria-label="소비 하위 메뉴">
+      <button type="button" class="subnav-btn active" role="tab" aria-selected="true" data-subgroup="spend" data-subtab="ledger">가계부</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="spend" data-subtab="tx">거래 내역</button>
+    </div>
+    <div id="spend-sub-ledger"></div>
+
+    <div id="spend-sub-tx" class="hidden">
     <!-- 기간별 KPI (일/주/월/연) + 전월 대비 -->
     <div class="spend-kpis">
       <div class="kpi"><div class="k-label">오늘 지출</div><div class="k-value" id="sp-today">—</div><div class="k-sub" id="sp-today-sub"></div></div>
@@ -469,6 +477,7 @@
         </div>
       </form>
     </div>
+    </div><!-- /spend-sub-tx -->
   </section>
 
   <!-- =================== 그래프 탭 =================== -->
@@ -521,7 +530,7 @@
   <section class="panel hidden" id="panel-stock">
     <header class="stock-head">
       <div class="stock-head-left">
-        <h2 class="stock-title">주식 대시보드</h2>
+        <h2 class="stock-title">주식</h2>
         <span class="sidecar-badge sidecar-unknown" id="sidecar-badge" title="KOSPI·KOSDAQ 지수 급변동 기준 사이드카(프로그램매매 일시정지) 발동 현황">
           <span class="sidecar-dot" aria-hidden="true"></span>
           <span class="sidecar-text" id="sidecar-text">확인 중…</span>
@@ -530,6 +539,20 @@
       </div>
       <div class="stock-updated muted small" id="stock-updated-at">—</div>
     </header>
+
+    <!-- 주식 하위 메뉴 (market.js). 대시보드 = 기존 화면 -->
+    <div class="subnav" role="tablist" aria-label="주식 하위 메뉴">
+      <button type="button" class="subnav-btn active" role="tab" aria-selected="true" data-subgroup="stock" data-subtab="leaders">주도주</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="stock" data-subtab="sectors">주도섹터</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="stock" data-subtab="overview">시장종합</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="stock" data-subtab="map">증시지도</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="stock" data-subtab="flows">수급</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="stock" data-subtab="news">뉴스</button>
+      <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-subgroup="stock" data-subtab="dashboard">대시보드</button>
+    </div>
+    <div id="stock-sub-market"></div>
+
+    <div id="stock-sub-dashboard" class="hidden">
 
     <!-- 1) 경제지표 8개 (4x2 그리드) -->
     <section class="stock-section">
@@ -714,6 +737,7 @@
         <div class="news-empty muted small">뉴스를 불러오는 중…</div>
       </div>
     </section>
+    </div><!-- /stock-sub-dashboard -->
   </section>
 
   <!-- =================== 주식 캘린더 =================== -->
@@ -1148,6 +1172,8 @@
 
 <!-- defer 를 붙여야 파싱을 막지 않는다. app.js 도 defer 라 실행 순서(Chart -> app)는 그대로 유지된다. -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+<script src="/ledger.js" defer></script>
+<script src="/market.js" defer></script>
 <script src="/app.js" defer></script>
 
 <!-- 서비스 워커 등록. 실패해도 앱은 그대로 동작해야 하므로 조용히 넘어간다.
