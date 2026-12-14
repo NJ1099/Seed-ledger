@@ -168,7 +168,7 @@
         </div>
 
         <div class="dash-card dash-trend">
-          <div class="dc-title">최근 30일 총자산</div>
+          <div class="dc-title">최근 30일 총자산 <button class="linklike dc-more" id="dt-more" type="button">1일·1달로 보기 →</button></div>
           <div class="spark-wrap">
             <canvas id="mini-spark" height="110"></canvas>
             <div class="chart-tooltip spark-tooltip hidden" id="spark-tooltip"></div>
@@ -482,20 +482,28 @@
 
   <!-- =================== 그래프 탭 =================== -->
   <section class="panel hidden" id="panel-graph">
-    <div class="graph-head">
-      <div class="range-chips" id="range-chips">
-        <button class="chip" data-range="7">1주일</button>
-        <button class="chip active" data-range="30">30일</button>
-        <button class="chip" data-range="90">90일</button>
-        <button class="chip" data-range="180">180일</button>
-        <button class="chip" data-range="365">1년</button>
-        <button class="chip" data-range="all">전체</button>
+    <!-- 내 자본 요약 — 지금 값과 선택한 기간의 변화를 크게 -->
+    <div class="cap-summary" id="cap-summary">
+      <div class="cap-main">
+        <div class="cap-lab">내 자본</div>
+        <div class="cap-val" id="cap-val">—</div>
+        <div class="cap-delta flat" id="cap-delta">—</div>
       </div>
+      <div class="unit-toggle" id="unit-toggle" role="tablist" aria-label="그래프 단위">
+        <button class="ut-btn active" data-unit="day" role="tab" aria-selected="true">1일</button>
+        <button class="ut-btn" data-unit="month" role="tab" aria-selected="false">1달</button>
+      </div>
+    </div>
+
+    <div class="graph-head">
+      <div class="range-chips" id="range-chips"><!-- 단위에 맞춰 renderRangeChips() 가 채운다 --></div>
       <div class="graph-stats" id="graph-stats"><!-- 최고/최저/평균/변동성 --></div>
     </div>
 
     <div class="chart-wrap">
+      <div class="chart-caption" id="chart-caption">일별 총자산</div>
       <canvas id="chart-total" height="240"></canvas>
+      <div class="chart-note hidden" id="chart-note"></div>
     </div>
     <div class="chart-wrap">
       <canvas id="chart-stack" height="240"></canvas>
@@ -504,7 +512,7 @@
     <!-- 일자별 잔고 표 — 스냅샷 시계열을 종가표처럼 일/변화/누적 컬럼으로 표시 -->
     <div class="graph-table-wrap" id="graph-table-wrap">
       <div class="graph-table-head">
-        <div class="gt-title">일자별 잔고 변화</div>
+        <div class="gt-title" id="graph-table-title">일자별 잔고 변화</div>
         <div class="gt-sub" id="graph-table-sub">—</div>
       </div>
       <table class="graph-table" id="graph-table">
@@ -512,7 +520,7 @@
           <tr>
             <th>날짜</th>
             <th>총자산</th>
-            <th>일간 변화</th>
+            <th id="graph-table-delta-h">일간 변화</th>
             <th>누적 변화</th>
             <th>주요 시세 메모</th>
           </tr>
@@ -522,7 +530,7 @@
     </div>
 
     <div class="graph-empty hidden" id="graph-empty">
-      <p>스냅샷이 3개 미만입니다. <button class="linklike" id="graph-snap-now">지금 스냅샷 저장</button> 하거나, 며칠 동안 서버를 돌려 기록을 쌓아주세요.</p>
+      <p>자본 기록이 2일 이상 쌓이면 그래프가 그려집니다. 앱을 열어 두면 하루 한 번 자동으로 기록돼요. <button class="linklike" id="graph-snap-now">지금 기록 저장</button></p>
     </div>
   </section>
 
