@@ -23,6 +23,9 @@ const state = {
   txSelectedDate: null,        // 'YYYY-MM-DD' 혹은 null (선택 없음 = 전체)
   calMonth: null,              // 'YYYY-MM' — 달력 표시 중인 월
   graphRange: 30,
+  graphUnit: 'day',            // 'day' | 'month' — 자본 그래프 단위
+  graphRangeByUnit: { day: 30, month: 12 },  // 단위를 바꿔도 각자 고른 기간을 기억
+  quotesReady: false,          // 시세를 한 번이라도 정상으로 받았는지 (자동 기록 전제)
   charts: {},
   editingTxId: null,
   txSelected: new Set(),
@@ -1126,6 +1129,7 @@ async function refreshQuotes() {
     if (mySeq !== _quoteSeq) return;
     state.quotes = r.quotes || {};
     state.exchangeRate = r.exchangeRate || null;
+    state.quotesReady = true;
     // 시세를 못 구한 티커 — 예전에는 서버도 클라도 조용해서, 사용자는 자기 자산에
     // 값이 안 붙는 이유(오타·상장폐지·미지원 거래소)를 구분할 방법이 없었다.
     state.missingQuotes = Array.isArray(r.missing) ? r.missing : [];
@@ -2684,6 +2688,27 @@ async function autoSnapshot() {
 /** 스냅샷 저장 실패 알림은 세션당 한 번만 — 자동 저장이라 자주 재시도된다. */
 let autoSnapshotWarned = false;
 
+/**
+ * 앱을 열어 두기만 해도 하루 1건 자본 기록이 쌓이게 한다.
+ * 예전에는 자산을 고칠 때만 스냅샷이 남아서, 손대지 않은 날은 그래프에 빈칸이 생겼다.
+ * 오늘 기록이 없거나 1시간 넘게 지났으면 최신 시세로 오늘 기록을 덮어쓴다(같은 날은 1건).
+ */
+const DAILY_SNAPSHOT_REFRESH_MS = 60 * 60 * 1000;
+let lastDailySnapshotTry = 0;
+async function maybeDailySnapshot() {
+  if (!state.quotesReady) return;                 // 시세를 못 받은 상태의 합계는 믿을 수 없다
+  if (!(Number(state.totalKRW) > 0)) return;
+  const now = Date.now();
+  if (now - lastDailySnapshotTry < DAILY_SNAPSHOT_REFRESH_MS) return;
+  lastDailySnapshotTry = now;
+  const today = todayKST();
+  const snap = (state.snapshots || []).find((s) => s.date === today);
+  const at = snap?.capturedAt ? Date.parse(snap.capturedAt) : NaN;
+  if (Number.isFinite(at) && now - at < DAILY_SNAPSHOT_REFRESH_MS) return;
+  await autoSnapshot();
+  if (state.tab === 'graph') renderGraph();
+}
+
 // 모든 영역 재렌더 (CRUD 후 단일 호출)
 function renderAll() {
   renderAssets();
@@ -3353,44 +3378,184 @@ function setupTxForm() {
 }
 
 // ---------- 그래프 ----------
+/** 단위별 기간 칩. day 는 일수, month 는 개월 수. */
+const GRAPH_RANGES = {
+  day:   [[7, '1주일'], [30, '30일'], [90, '90일'], [180, '180일'], [365, '1년'], ['all', '전체']],
+  month: [[6, '6개월'], [12, '1년'], [36, '3년'], ['all', '전체']],
+};
+
 function setupGraph() {
   $('#range-chips').addEventListener('click', (e) => {
     const b = e.target.closest('[data-range]');
     if (!b) return;
-    $$('#range-chips .chip').forEach(c => c.classList.remove('active'));
-    b.classList.add('active');
     const r = b.getAttribute('data-range');
     state.graphRange = r === 'all' ? 'all' : Number(r);
+    state.graphRangeByUnit[state.graphUnit] = state.graphRange;
+    renderRangeChips();
+    renderGraph();
+  });
+  $('#unit-toggle').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-unit]');
+    if (!b) return;
+    const unit = b.getAttribute('data-unit') === 'month' ? 'month' : 'day';
+    if (unit === state.graphUnit) return;
+    state.graphUnit = unit;
+    state.graphRange = state.graphRangeByUnit[unit];
+    $$('#unit-toggle .ut-btn').forEach((x) => {
+      const on = x.getAttribute('data-unit') === unit;
+      x.classList.toggle('active', on);
+      x.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    renderRangeChips();
     renderGraph();
   });
   $('#graph-snap-now').addEventListener('click', takeSnapshot);
+  // 대시보드 "최근 30일 총자산" 카드에서 그래프 탭으로 바로 이동.
+  const more = document.getElementById('dt-more');
+  if (more) more.addEventListener('click', () => {
+    const tab = document.querySelector('.tab[data-tab="graph"]');
+    if (tab) tab.click();
+  });
+  renderRangeChips();
+}
+
+function renderRangeChips() {
+  const wrap = $('#range-chips');
+  if (!wrap) return;
+  const cur = String(state.graphRange);
+  wrap.innerHTML = GRAPH_RANGES[state.graphUnit].map(([v, label]) =>
+    `<button class="chip${String(v) === cur ? ' active' : ''}" data-range="${v}">${label}</button>`
+  ).join('');
+}
+
+/**
+ * 스냅샷을 그래프 단위에 맞게 정리한다.
+ *  - day: 날짜순 그대로 (하루 1건 — 같은 날은 저장 시 덮어쓴다)
+ *  - month: 달마다 **그 달의 마지막 기록 1건** = 월말 잔고. 이번 달은 가장 최근 기록.
+ * 각 항목에 key 를 붙인다 (day: YYYY-MM-DD, month: YYYY-MM).
+ */
+function aggregateSnapshots(snaps, unit) {
+  const sorted = (snaps || [])
+    .filter((s) => s && typeof s.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.date) && Number.isFinite(s.totalKRW))
+    .slice()
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  if (unit !== 'month') return sorted.map((s) => ({ ...s, key: s.date }));
+  const byMonth = new Map();
+  for (const s of sorted) byMonth.set(s.date.slice(0, 7), s);
+  return [...byMonth.entries()].map(([m, s]) => ({ ...s, key: m }));
+}
+
+/**
+ * 기간 칩으로 자르기. today 는 'YYYY-MM-DD' (KST).
+ *  - day: 오늘 포함 range 일 (7 → 오늘과 앞의 6일)
+ *  - month: 이번 달 포함 range 개월 (6 → 이번 달과 앞의 5개월)
+ */
+function filterSnapshotsByRange(points, unit, range, today) {
+  if (range === 'all' || !Number.isFinite(range) || range <= 0) return points.slice();
+  if (unit === 'month') {
+    const y = Number(today.slice(0, 4)), m = Number(today.slice(5, 7));
+    const idx = y * 12 + (m - 1) - (range - 1);
+    const cutoff = `${Math.floor(idx / 12)}-${String((idx % 12) + 1).padStart(2, '0')}`;
+    return points.filter((p) => p.key >= cutoff);
+  }
+  const t = new Date(`${today}T00:00:00Z`);
+  t.setUTCDate(t.getUTCDate() - (range - 1));
+  const cutoff = t.toISOString().slice(0, 10);
+  return points.filter((p) => p.key >= cutoff);
+}
+
+/** 그래프 축 라벨: day → 12/14, month → 26.12 */
+function fmtGraphAxisLabel(key, unit) {
+  if (!key) return '';
+  if (unit === 'month') return `${key.slice(2, 4)}.${key.slice(5, 7)}`;
+  return `${Number(key.slice(5, 7))}/${Number(key.slice(8, 10))}`;
+}
+
+/** 툴팁·표 제목: day → 2026년 12월 14일 (월), month → 2026년 12월 */
+function fmtGraphLongLabel(key, unit) {
+  if (!key) return '';
+  const y = key.slice(0, 4), mo = Number(key.slice(5, 7));
+  if (unit === 'month') return `${y}년 ${mo}월`;
+  const d = Number(key.slice(8, 10));
+  const dow = '일월화수목금토'[new Date(`${key}T00:00:00Z`).getUTCDay()];
+  return `${y}년 ${mo}월 ${d}일 (${dow})`;
+}
+
+/** 부호 붙인 짧은 금액: +₩ 120만 / −₩ 3.5만 */
+function fmtSignedKRWShort(n) {
+  if (n == null || !isFinite(n)) return '—';
+  if (n === 0) return fmtKRWShort(0);
+  return (n > 0 ? '+' : '−') + fmtKRWShort(Math.abs(n));
+}
+
+/** 직전 점과 비교한 문구. month 는 전월, day 는 바로 전날이면 전일, 아니면 그 날짜. */
+function graphPrevLabel(prevKey, curKey, unit) {
+  if (unit === 'month') return '전월 대비';
+  const a = new Date(`${prevKey}T00:00:00Z`), b = new Date(`${curKey}T00:00:00Z`);
+  if ((b - a) / 86400000 === 1) return '전일 대비';
+  return `${fmtGraphAxisLabel(prevKey, 'day')} 대비`;
+}
+
+/** 내 자본 요약 (그래프 탭 맨 위) — 지금 값 + 선택한 기간 첫 점 대비 변화. */
+function renderCapitalSummary(points) {
+  const valEl = document.getElementById('cap-val');
+  const deltaEl = document.getElementById('cap-delta');
+  if (!valEl || !deltaEl) return;
+  const last = points.length ? points[points.length - 1].totalKRW : null;
+  const current = Number(state.totalKRW) > 0 ? state.totalKRW : last;
+  valEl.textContent = current != null ? fmtKRW(current) : '—';
+  deltaEl.className = 'cap-delta flat';
+  if (current == null || points.length < 1 || !points[0].totalKRW || (points.length < 2 && current === points[0].totalKRW)) {
+    deltaEl.textContent = '기록이 더 쌓이면 변화가 표시됩니다';
+    return;
+  }
+  const first = points[0];
+  const diff = current - first.totalKRW;
+  const pct = (diff / first.totalKRW) * 100;
+  const cls = diff > 0 ? 'up' : diff < 0 ? 'down' : 'flat';
+  const arrow = diff > 0 ? '▲ ' : diff < 0 ? '▼ ' : '';
+  deltaEl.className = 'cap-delta ' + cls;
+  // 기준점: 1일 단위는 그날 기록, 1달 단위는 그 달 마지막 기록(월말).
+  const base = state.graphUnit === 'month'
+    ? `${fmtGraphLongLabel(first.key, 'month')} 말 대비`
+    : `${fmtGraphLongLabel(first.key, 'day')} 대비`;
+  deltaEl.innerHTML = `${arrow}${esc(fmtKRWShort(Math.abs(diff)))} (${esc(fmtPct(pct, 2))})`
+    + `<span class="cap-period">${esc(base)}</span>`;
 }
 
 function renderGraph() {
-  const snaps = state.snapshots.slice().sort((a, b) => a.date < b.date ? -1 : 1);
+  const unit = state.graphUnit === 'month' ? 'month' : 'day';
+  const points = aggregateSnapshots(state.snapshots, unit);
   const empty = $('#graph-empty');
   const tableWrap = $('#graph-table-wrap');
-  if (snaps.length < 3) {
+  const caption = document.getElementById('chart-caption');
+  const note = document.getElementById('chart-note');
+  if (caption) caption.textContent = unit === 'month' ? '월별 총자산 (그 달 마지막 기록 기준)' : '일별 총자산';
+  if (note) note.classList.add('hidden');
+
+  // 선이 되려면 최소 2일치 기록이 필요하다. 월 단위는 1개월치라도 점으로 보여준다.
+  const dayCount = aggregateSnapshots(state.snapshots, 'day').length;
+  if (dayCount < 2) {
     empty.classList.remove('hidden');
     if (state.charts.total) { state.charts.total.destroy(); state.charts.total = null; }
     if (state.charts.stack) { state.charts.stack.destroy(); state.charts.stack = null; }
     $('#graph-stats').innerHTML = '';
     if (tableWrap) tableWrap.classList.add('hidden');
+    renderCapitalSummary(points);
     return;
   }
   empty.classList.add('hidden');
   if (tableWrap) tableWrap.classList.remove('hidden');
 
-  // 기간 필터
-  let filtered = snaps;
-  if (state.graphRange !== 'all') {
-    const d0 = new Date();
-    d0.setDate(d0.getDate() - state.graphRange);
-    const cutoff = d0.toISOString().slice(0, 10);
-    filtered = snaps.filter(s => s.date >= cutoff);
-    if (filtered.length < 2) filtered = snaps.slice(-Math.max(3, state.graphRange));
+  // 기간 필터 — 고른 기간에 점이 2개 미만이면 최근 기록으로 채워 선이 끊기지 않게.
+  let filtered = filterSnapshotsByRange(points, unit, state.graphRange, todayKST());
+  if (filtered.length < 2) filtered = points.slice(-Math.max(2, Math.min(points.length, 3)));
+  if (note && unit === 'month' && filtered.length < 2) {
+    note.textContent = '아직 한 달치 기록뿐이에요. 다음 달부터 월별 선이 이어집니다.';
+    note.classList.remove('hidden');
   }
-  const labels = filtered.map(s => s.date);
+  renderCapitalSummary(filtered);
+  const labels = filtered.map(s => s.key);
   const totals = filtered.map(s => s.totalKRW);
 
   // 라인 차트 — 포인트마다 잔고 수치 라벨을 직접 표시 (포인트 수가 많으면 간격을 두어 가독성 유지).
@@ -3470,20 +3635,26 @@ function renderGraph() {
         legend: { display: false },
         tooltip: {
           callbacks: {
-            // 날짜를 헤더로
-            title: (items) => items[0]?.label || '',
-            // 잔고 + 전일 대비% + 시작 대비%
+            // 날짜(또는 월)를 헤더로
+            title: (items) => {
+              const i = items[0]?.dataIndex;
+              if (i == null) return '';
+              const head = fmtGraphLongLabel(labels[i], unit);
+              // 월 단위는 어느 날 기록인지 함께 (월말 잔고 = 그 달 마지막 기록).
+              return unit === 'month' ? `${head} · ${fmtGraphAxisLabel(filtered[i].date, 'day')} 기록` : head;
+            },
+            // 잔고 + 직전 점 대비 + 시작 대비
             label: (c) => {
               const i = c.dataIndex;
               const v = c.parsed.y;
               const lines = [`총자산: ${fmtKRW(v)}`];
               if (i > 0 && totals[i - 1]) {
                 const dPct = ((v - totals[i - 1]) / totals[i - 1]) * 100;
-                lines.push(`전일 대비: ${dPct >= 0 ? '+' : ''}${dPct.toFixed(2)}% (${dPct >= 0 ? '+' : ''}${fmtKRWShort(v - totals[i - 1])})`);
+                lines.push(`${graphPrevLabel(labels[i - 1], labels[i], unit)}: ${fmtPct(dPct, 2)} (${fmtSignedKRWShort(v - totals[i - 1])})`);
               }
-              if (totals[0]) {
+              if (i > 0 && totals[0]) {
                 const sPct = ((v - totals[0]) / totals[0]) * 100;
-                lines.push(`시작 대비: ${sPct >= 0 ? '+' : ''}${sPct.toFixed(2)}% (${sPct >= 0 ? '+' : ''}${fmtKRWShort(v - totals[0])})`);
+                lines.push(`기간 시작 대비: ${fmtPct(sPct, 2)} (${fmtSignedKRWShort(v - totals[0])})`);
               }
               return lines;
             },
@@ -3494,17 +3665,20 @@ function renderGraph() {
         x: {
           grid: { color: '#E5E8EB' },
           ticks: {
-            color: '#8B95A1', font: { size: 10 },
-            // 7일 이하면 모든 날짜 표시. 그 이상은 Chart.js 자동 간격.
+            color: '#8B95A1', font: { size: 11 },
+            // 14개 이하면 모든 날짜/월 표시. 그 이상은 Chart.js 자동 간격.
             autoSkip: labels.length > 14,
+            maxTicksLimit: 8,
             maxRotation: 0,
             minRotation: 0,
+            callback: (v) => fmtGraphAxisLabel(labels[v], unit),
           },
         },
         y: {
           grid: { color: '#E5E8EB' },
           ticks: {
-            color: '#8B95A1', font: { size: 10 },
+            color: '#8B95A1', font: { size: 11 },
+            maxTicksLimit: 6,
             callback: (v) => fmtKRWShort(v),
           },
         },
@@ -3542,7 +3716,7 @@ function renderGraph() {
         legend: { position: 'bottom', labels: { font: { size: 11 }, boxWidth: 10 } },
         tooltip: {
           callbacks: {
-            title: (items) => items[0]?.label || '',
+            title: (items) => fmtGraphLongLabel(labels[items[0]?.dataIndex], unit),
             label: (c) => {
               const v = Number(c.parsed.y) || 0;
               if (v <= 0) return null; // 0인 자산은 라인 숨김
@@ -3562,8 +3736,9 @@ function renderGraph() {
         x: {
           stacked: true, grid: { color: '#E5E8EB' },
           ticks: {
-            color: '#8B95A1', font: { size: 10 },
-            autoSkip: labels.length > 14, maxRotation: 0, minRotation: 0,
+            color: '#8B95A1', font: { size: 11 },
+            autoSkip: labels.length > 14, maxTicksLimit: 8, maxRotation: 0, minRotation: 0,
+            callback: (v) => fmtGraphAxisLabel(labels[v], unit),
           },
         },
         y: {
@@ -3583,21 +3758,21 @@ function renderGraph() {
   const variance = totals.reduce((s, v) => s + (v - avg) ** 2, 0) / totals.length;
   const stdev = Math.sqrt(variance);
 
+  // 연환산 수익률(CAGR)은 기록이 1년 가까이(330일+) 있을 때만 의미가 있다.
   let cagrStr = '—';
-  if (state.graphRange === 365 && totals.length >= 2 && totals[0] > 0) {
-    const span = (new Date(labels[labels.length - 1]) - new Date(labels[0])) / 86400000;
-    const years = span / 365;
-    if (years > 0) {
-      const cagr = (Math.pow(totals[totals.length - 1] / totals[0], 1 / years) - 1) * 100;
-      cagrStr = fmtPct(cagr, 2);
-    }
+  const spanDays = (new Date(filtered[filtered.length - 1].date) - new Date(filtered[0].date)) / 86400000;
+  const showCagr = spanDays >= 330 && totals[0] > 0;
+  if (showCagr) {
+    const years = spanDays / 365;
+    const cagr = (Math.pow(totals[totals.length - 1] / totals[0], 1 / years) - 1) * 100;
+    cagrStr = fmtPct(cagr, 2);
   }
 
   $('#graph-stats').innerHTML = `
     <div class="gs"><span class="lab">최고</span><span class="v">${fmtKRWShort(max)}</span></div>
     <div class="gs"><span class="lab">최저</span><span class="v">${fmtKRWShort(min)}</span></div>
     <div class="gs"><span class="lab">평균</span><span class="v">${fmtKRWShort(avg)}</span></div>
-    <div class="gs"><span class="lab">${state.graphRange === 365 ? 'CAGR' : '변동성(σ)'}</span><span class="v">${state.graphRange === 365 ? cagrStr : fmtKRWShort(stdev)}</span></div>
+    <div class="gs"><span class="lab">${showCagr ? '연환산(CAGR)' : '변동성(σ)'}</span><span class="v">${showCagr ? cagrStr : fmtKRWShort(stdev)}</span></div>
   `;
 
   renderGraphTable(filtered);
@@ -3608,13 +3783,18 @@ function renderGraphTable(filtered) {
   const tbody = $('#graph-table tbody');
   const sub = $('#graph-table-sub');
   if (!tbody || !filtered || !filtered.length) return;
+  const unit = state.graphUnit === 'month' ? 'month' : 'day';
+  const titleEl = document.getElementById('graph-table-title');
+  const deltaH = document.getElementById('graph-table-delta-h');
+  if (titleEl) titleEl.textContent = unit === 'month' ? '월별 잔고 변화' : '일자별 잔고 변화';
+  if (deltaH) deltaH.textContent = unit === 'month' ? '월간 변화' : '일간 변화';
 
   const first = filtered[0]?.totalKRW || 0;
   // 최신 → 과거 순으로 표시 (위쪽 = 최신, 종가표 관례).
   const reversed = filtered.slice().reverse();
 
   const rowsHTML = reversed.map((s, i) => {
-    const date = s.date;
+    const date = unit === 'month' ? fmtGraphLongLabel(s.key || s.date.slice(0, 7), 'month') : s.date;
     const total = s.totalKRW || 0;
     // i=0 이 최신. 이전 일자(reversed[i+1])와의 차이가 일간 변화.
     const prev = reversed[i + 1];
@@ -3644,7 +3824,9 @@ function renderGraphTable(filtered) {
   }).join('');
 
   tbody.innerHTML = rowsHTML;
-  if (sub) sub.textContent = `${filtered.length}건 · ${filtered[0].date} ~ ${filtered[filtered.length - 1].date}`;
+  if (sub) sub.textContent = unit === 'month'
+    ? `${filtered.length}개월 · ${fmtGraphLongLabel(filtered[0].key, 'month')} ~ ${fmtGraphLongLabel(filtered[filtered.length - 1].key, 'month')}`
+    : `${filtered.length}건 · ${filtered[0].date} ~ ${filtered[filtered.length - 1].date}`;
 }
 
 // ---------- 스냅샷 ----------
@@ -5263,6 +5445,7 @@ function schedulePolling() {
     // 예전에는 숨은 탭에서도 15초마다 요청 + 전체 렌더를 계속 돌렸다.
     if (document.hidden) return;
     await refreshQuotes();
+    await maybeDailySnapshot();
   };
   tick();
   setInterval(tick, 15_000);

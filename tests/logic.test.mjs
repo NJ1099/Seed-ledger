@@ -126,3 +126,56 @@ test('예수금: 재가져오기·재동기화는 delete 가 아니라 null 을 
     `null 삭제 신호가 ${nulls.length}곳뿐이다 — PDF 재가져오기와 증권사 재동기화 두 곳 모두 필요하다`,
   );
 });
+
+// ── 자본 그래프 1일 / 1달 단위 ─────────────────────────────
+const aggregateSnapshots = loadFn('aggregateSnapshots');
+const filterSnapshotsByRange = loadFn('filterSnapshotsByRange');
+const fmtGraphAxisLabel = loadFn('fmtGraphAxisLabel');
+const fmtGraphLongLabel = loadFn('fmtGraphLongLabel');
+
+const snapsFixture = [
+  { date: '2026-12-14', totalKRW: 500 },
+  { date: '2026-10-31', totalKRW: 300 },
+  { date: '2026-11-03', totalKRW: 350 },
+  { date: '2026-10-02', totalKRW: 200 },
+  { date: '2026-11-29', totalKRW: 420 },
+  { date: '2026-12-01', totalKRW: 450 },
+  { date: 'bad', totalKRW: 1 },
+  { date: '2026-12-02', totalKRW: NaN },
+];
+
+test('1일 단위는 날짜순으로 정렬하고 잘못된 기록은 뺀다', () => {
+  const pts = aggregateSnapshots(snapsFixture, 'day');
+  assert.deepEqual(pts.map((p) => p.key),
+    ['2026-10-02', '2026-10-31', '2026-11-03', '2026-11-29', '2026-12-01', '2026-12-14']);
+});
+
+test('1달 단위는 달마다 마지막 기록(월말 잔고) 하나만 남긴다', () => {
+  const pts = aggregateSnapshots(snapsFixture, 'month');
+  assert.deepEqual(pts.map((p) => [p.key, p.totalKRW, p.date]), [
+    ['2026-10', 300, '2026-10-31'],
+    ['2026-11', 420, '2026-11-29'],
+    ['2026-12', 500, '2026-12-14'],
+  ]);
+});
+
+test('기간 필터: 1일 단위는 오늘 포함 N일, 1달 단위는 이번 달 포함 N개월', () => {
+  const day = aggregateSnapshots(snapsFixture, 'day');
+  assert.deepEqual(filterSnapshotsByRange(day, 'day', 14, '2026-12-14').map((p) => p.key),
+    ['2026-12-01', '2026-12-14']);
+  const month = aggregateSnapshots(snapsFixture, 'month');
+  assert.deepEqual(filterSnapshotsByRange(month, 'month', 2, '2026-12-14').map((p) => p.key),
+    ['2026-11', '2026-12']);
+  // 연도를 넘어가는 경우 (1월에서 6개월 → 전년 8월부터)
+  const cross = [{ key: '2025-07' }, { key: '2025-08' }, { key: '2026-01' }];
+  assert.deepEqual(filterSnapshotsByRange(cross, 'month', 6, '2026-01-10').map((p) => p.key),
+    ['2025-08', '2026-01']);
+  assert.equal(filterSnapshotsByRange(month, 'month', 'all', '2026-12-14').length, 3);
+});
+
+test('축·툴팁 라벨 형식', () => {
+  assert.equal(fmtGraphAxisLabel('2026-12-04', 'day'), '12/4');
+  assert.equal(fmtGraphAxisLabel('2026-12', 'month'), '26.12');
+  assert.equal(fmtGraphLongLabel('2026-12-14', 'day'), '2026년 12월 14일 (월)');
+  assert.equal(fmtGraphLongLabel('2026-03', 'month'), '2026년 3월');
+});
