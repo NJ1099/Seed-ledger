@@ -15,8 +15,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Render Free cold start 대비 — 먼저 깨운다 (실패해도 무시).
+      # 429 는 앱이 아니라 Render 앞단이 낸다(/healthz 는 앱이 항상 200). 2026-12-19 두 회차가
+      # 전부 429 로 끝났고 그 시각 서버 로그가 0건이었다 — 요청이 인스턴스까지 오지 않았다.
+      # 응답 헤더를 남겨 누가 막았는지(x-render-routing 등) 다음 실패 때 바로 보이게 한다.
       - name: 서버 깨우기
-        run: curl -fsS -m 90 "https://seed-ledger.onrender.com/healthz" || true
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -sS -m 90 -o /dev/null -D /tmp/hz.h -w '%{http_code}' \
+              "https://seed-ledger.onrender.com/healthz" || true)
+            echo "[healthz try $i] HTTP $code"
+            grep -iE '^(server|x-render|retry-after|cf-ray|rndr)' /tmp/hz.h || true
+            [ "$code" = "200" ] && exit 0
+            sleep 60
+          done
+          echo "::warning::healthz 가 5분 동안 200 을 주지 않음 (마지막 HTTP $code)"
 
       # 🔴 NEWS_CRON_SECRET 은 repo Secret 에 넣는다. 서버에도 같은 값을 넣어야 잠긴다.
       #    둘 다 비어 있으면 예전처럼 인증 없이 동작한다(뉴스가 끊기지 않도록).
@@ -25,7 +37,8 @@ jobs:
         env:
           CRON_SECRET: ${{ secrets.NEWS_CRON_SECRET }}
         run: |
-          curl -fsS -m 120 --retry 2 --retry-delay 20 --retry-all-errors \
+          curl -fsS -m 120 --retry 4 --retry-delay 60 --retry-all-errors \
+            -D - \
             -H "x-cron-secret: ${CRON_SECRET}" \
             "https://seed-ledger.onrender.com/api/news-push-now?scheduled=1" \
             -w "\n[HTTP %{http_code}]\n"
