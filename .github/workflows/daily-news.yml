@@ -13,6 +13,12 @@ on:
 jobs:
   push-news:
     runs-on: ubuntu-latest
+    # 서버 주소. Vercel 로 옮기면 repo 의 Actions 변수 SEED_BASE_URL 에 새 주소를 넣는다
+    # (Settings › Secrets and variables › Actions › Variables). 비어 있으면 예전 Render 주소.
+    # Vercel 에서는 Vercel Cron 이 같은 일을 하고, 이 워크플로는 예비로 남는다 —
+    # 서버가 slot 을 Upstash 에 선점하므로 둘 다 불러도 한 번만 나간다.
+    env:
+      BASE_URL: ${{ vars.SEED_BASE_URL || 'https://seed-ledger.onrender.com' }}
     steps:
       # Render Free cold start 대비 — 먼저 깨운다 (실패해도 무시).
       # 429 는 앱이 아니라 Render 앞단이 낸다(/healthz 는 앱이 항상 200). 2026-12-19 두 회차가
@@ -22,7 +28,7 @@ jobs:
         run: |
           for i in 1 2 3 4 5; do
             code=$(curl -sS -m 90 -o /dev/null -D /tmp/hz.h -w '%{http_code}' \
-              "https://seed-ledger.onrender.com/healthz" || true)
+              "${BASE_URL}/healthz" || true)
             echo "[healthz try $i] HTTP $code"
             grep -iE '^(server|x-render|retry-after|cf-ray|rndr)' /tmp/hz.h || true
             [ "$code" = "200" ] && exit 0
@@ -40,12 +46,12 @@ jobs:
           curl -fsS -m 120 --retry 4 --retry-delay 60 --retry-all-errors \
             -D - \
             -H "x-cron-secret: ${CRON_SECRET}" \
-            "https://seed-ledger.onrender.com/api/news-push-now?scheduled=1" \
+            "${BASE_URL}/api/news-push-now?scheduled=1" \
             -w "\n[HTTP %{http_code}]\n"
 
       # 주요 이벤트(toss) 갱신 트리거 — GET 시 stale 이면 서버가 백그라운드 갱신.
       - name: 이벤트 갱신 트리거
         run: |
           curl -fsS -m 60 --retry 1 --retry-delay 10 \
-            "https://seed-ledger.onrender.com/api/events" -o /dev/null \
+            "${BASE_URL}/api/events" -o /dev/null \
             -w "[events HTTP %{http_code}]\n" || true

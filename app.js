@@ -4819,11 +4819,13 @@ function setupBrokerLink() {
 
   // 서버가 토스로 나갈 때의 공인 IP — 토스 "허용 IP 관리" 등록 안내용. 1회 조회 후 캐시.
   let egressIpCache = null;
+  let egressDynamicMsg = '';   // 서버가 고정 IP 가 없다고 답했을 때(Vercel) 그 안내문
   async function loadEgressIp() {
     if (egressIpCache) return egressIpCache;
     try {
       const r = await fetch('/api/broker-egress-ip').then(x => x.json()).catch(() => null);
       if (r && r.ok && r.ip) { egressIpCache = r.ip; return r.ip; }
+      if (r && r.dynamic && r.error) egressDynamicMsg = String(r.error);
     } catch { /* noop */ }
     return null;
   }
@@ -4837,8 +4839,10 @@ function setupBrokerLink() {
       ipNoteEl.innerHTML = `이 서버가 토스에 접속하는 IP: <code>${esc(ip)}</code><br>` +
         `토스증권 앱/WTS <b>설정 › Open API › 허용 IP 관리</b>에 이 IP를 등록해야 실전 연동이 됩니다.` +
         `<br><span class="muted small">Render 배포 시 Render 대시보드의 Outbound IP 목록도 함께 등록하세요.</span>`;
+    } else if (egressDynamicMsg) {
+      ipNoteEl.innerHTML = `토스 실전 연동은 <b>허용 IP 등록</b>이 필수예요. ${esc(egressDynamicMsg)}`;
     } else {
-      ipNoteEl.innerHTML = '토스 실전 연동은 <b>허용 IP 등록</b>이 필수예요. 서버 IP는 Render 대시보드의 <b>Outbound IP</b> 목록을 확인해 토스 허용 IP 관리에 등록하세요.';
+      ipNoteEl.innerHTML = '토스 실전 연동은 <b>허용 IP 등록</b>이 필수예요. 서버 IP는 호스팅 대시보드(Render 등)의 <b>Outbound IP</b> 목록을 확인해 토스 허용 IP 관리에 등록하세요.';
     }
   }
 

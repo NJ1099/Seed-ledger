@@ -52,6 +52,15 @@ const {
 
 const root = __dirname;
 
+// ---------- 실행 환경 ----------
+// Vercel 에서는 server.js 가 api/index.js 를 통해 **함수로** 불린다. 그때는
+//   - 프로세스가 요청 사이에 얼려지므로 setInterval 백그라운드 작업이 돌지 않는다(→ Vercel Cron)
+//   - 배포 폴더는 읽기 전용이고 /tmp 만 쓸 수 있다(→ DATA_DIR 를 /tmp 로)
+//   - 인스턴스가 여러 개 뜰 수 있어 메모리 상태가 공유되지 않는다(→ Upstash Redis)
+// `node server.js` 로 직접 띄우면(Render·로컬) 예전과 똑같이 동작한다.
+const IS_MAIN = require.main === module;
+const IS_SERVERLESS = !!process.env.VERCEL;
+
 // .env 파일 직접 파싱 — zero-deps 정책상 dotenv 패키지 안 씀.
 // 기존 process.env 값을 덮어쓰지 않으므로 Render 환경변수가 항상 우선.
 function loadDotEnv() {
@@ -84,19 +93,31 @@ loadDotEnv();
 const portArg = process.argv.find(a => /^\d+$/.test(a));
 const port = parseInt(process.env.PORT || portArg || '4274', 10);
 
-const DATA_DIR = path.join(root, 'data');
+// 저장소에 함께 배포되는 읽기 전용 데이터(번들)와, 서버가 쓰는 데이터(캐시·로그)를 나눈다.
+// 서버리스에서는 쓰기 폴더를 /tmp 로 옮긴다 — /tmp 는 인스턴스마다 따로이고 언제든 사라지므로
+// **캐시로만** 쓴다. 꼭 남아야 하는 값(이벤트·종목 마스터·뉴스 발송 기록·페어링)은 Upstash 에 둔다.
+const BUNDLED_DATA_DIR = path.join(root, 'data');
+const DATA_DIR = IS_SERVERLESS ? path.join(require('os').tmpdir(), 'seed-data') : BUNDLED_DATA_DIR;
 const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
 const QUOTE_CACHE_FILE = path.join(DATA_DIR, 'quote-cache.json');
 const POPULAR_TICKERS_FILE = path.join(DATA_DIR, 'popular-tickers.json');
 const STOCK_MASTER_FILE = path.join(DATA_DIR, 'stock-master.json');
-const STOCK_SYMBOLS_FILE = path.join(DATA_DIR, 'stock-symbols.json');
-const MARKET_CALENDAR_FILE = path.join(DATA_DIR, 'market-calendar.json');
+const STOCK_SYMBOLS_FILE = path.join(BUNDLED_DATA_DIR, 'stock-symbols.json');
+const MARKET_CALENDAR_FILE = path.join(BUNDLED_DATA_DIR, 'market-calendar.json');
 const DART_CORPCODE_FILE = path.join(DATA_DIR, 'dart-corpcodes.json');
 const LOG_DIR = path.join(DATA_DIR, 'logs');
 const SERVER_LOG = path.join(LOG_DIR, 'server.log');
 
 for (const d of [DATA_DIR, LOG_DIR]) {
   try { fs.mkdirSync(d, { recursive: true }); } catch {}
+}
+// 서버리스: 번들에 들어 있는 초기 파일을 쓰기 폴더로 복사해 둔다(인스턴스가 처음 뜰 때 한 번).
+if (IS_SERVERLESS) {
+  for (const f of ['events.json', 'popular-tickers.json']) {
+    const dst = path.join(DATA_DIR, f);
+    if (fs.existsSync(dst)) continue;
+    try { fs.copyFileSync(path.join(BUNDLED_DATA_DIR, f), dst); } catch {}
+  }
 }
 if (!fs.existsSync(EVENTS_FILE)) fs.writeFileSync(EVENTS_FILE, JSON.stringify({ version: 2, updatedAt: '', events: [] }, null, 2));
 if (!fs.existsSync(QUOTE_CACHE_FILE)) fs.writeFileSync(QUOTE_CACHE_FILE, JSON.stringify({ updatedAt: '', quotes: {} }, null, 2));
@@ -164,57 +185,10 @@ function nowKST() {
 // ---------- 보안 가드 ----------
 const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-// 정적 서빙 화이트리스트. 여기 등록된 경로만 브라우저로 나간다.
-// 예전에는 루트 하위 아무 파일이나 서빙해서 /.env(실제 API 키 포함) · /HANDOFF.md ·
-// /server.js 가 그대로 노출됐다. 새 정적 자산을 추가하면 반드시 이 목록에도 등록할 것.
-const PUBLIC_FILES = new Set([
-  '/index.html',
-  '/app.js',
-  '/styles.css',
-  '/favicon.ico',
-  // PWA (홈 화면 설치). 여기 빠지면 404 가 나는데 브라우저는 조용히 설치만 안 된다.
-  '/manifest.webmanifest',
-  '/sw.js',
-  '/icons/apple-touch-icon.png',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
-  '/icons/icon-maskable-512.png',
-  // 가계부 · 주식 하위 메뉴
-  '/ledger.js',
-  '/market.js',
-]);
+// 정적 서빙 화이트리스트와 보안 헤더는 publicFiles.js 에 있다. Vercel 빌드(scripts/build-public.js)와
+// vercel.json 이 같은 목록·같은 CSP 를 써야 해서 한 곳으로 모았다.
+const { PUBLIC_FILES, CONTENT_SECURITY_POLICY, SECURITY_HEADERS } = require('./publicFiles');
 const SAFE_TICKER_RE = /^[A-Za-z0-9.^_=-]{1,20}$/;
-
-// 모든 응답에 붙는 보안 헤더. 자산 장부·증권사 키·admin 토큰이 localStorage 에 있어
-// XSS 한 번이 곧 전 재산 정보 노출이다. CSP 로 스크립트 출처를 자기 자신과
-// jsDelivr(Chart.js·SheetJS·pdf.js·Pretendard) 로만 좁힌다.
-// - script-src 에 'unsafe-inline' 없음: 인라인 스크립트/핸들러를 쓰지 않는다.
-// - style-src 'unsafe-inline': JS 템플릿이 style="..." 속성을 만든다(스타일 주입은
-//   스크립트 실행으로 이어지지 않으므로 허용하되, 제거는 후속 과제).
-// - worker-src blob: pdf.js 가 교차 출처 워커를 blob 래퍼로 띄운다.
-// - img-src *.pstatic.net: 네이버 종목 로고(itemLogoPngUrl) 출처.
-const CONTENT_SECURITY_POLICY = [
-  "default-src 'self'",
-  "script-src 'self' https://cdn.jsdelivr.net",
-  "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'",
-  "font-src 'self' https://cdn.jsdelivr.net data:",
-  "img-src 'self' data: https://*.pstatic.net",
-  "connect-src 'self'",
-  "worker-src 'self' blob: https://cdn.jsdelivr.net",
-  "manifest-src 'self'",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-].join('; ');
-
-const SECURITY_HEADERS = {
-  'Content-Security-Policy': CONTENT_SECURITY_POLICY,
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'no-referrer',
-  'Cross-Origin-Opener-Policy': 'same-origin',
-};
 
 function applySecurityHeaders(res) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
@@ -1258,6 +1232,8 @@ async function handleQuotes(req, res) {
 // PDF 파싱은 인증 없이 부를 수 있고 CPU 를 많이 쓴다(=서버를 눕히기 가장 쉬운 경로).
 // 그래서 ①IP 단위 호출 상한 ②본문 크기 상한을 기본값(20MB)보다 낮게 둔다.
 // 거래내역 PDF 는 보통 1MB 안팎이라 10MB 면 정상 사용을 막지 않는다.
+// ⚠️ Vercel 함수는 요청 본문이 4.5MB 를 넘으면 함수에 닿기도 전에 413 으로 끊는다
+//    (이 상수와 무관하게). 그래서 Vercel 에서는 실질 상한이 4.5MB 다.
 const PDF_MAX_BYTES = 10 * 1024 * 1024;
 
 async function handleImportPdf(req, res) {
@@ -1310,7 +1286,9 @@ async function handleImportPdf(req, res) {
 const TRUSTED_PROXY_HOPS = (() => {
   const v = process.env.TRUSTED_PROXY_HOPS;
   if (v != null && String(v).trim() !== '') return Math.max(0, parseInt(v, 10) || 0);
-  return process.env.RENDER ? 1 : 0;
+  // Render 는 프록시 1단. Vercel 은 x-forwarded-for 를 접속자 IP 하나로 **덮어쓴다**
+  // (클라이언트가 보낸 값을 남기지 않는다) — 그래서 홉 1이면 맨 오른쪽 = 실제 접속자다.
+  return (process.env.RENDER || process.env.VERCEL) ? 1 : 0;
 })();
 
 function clientIp(req) {
@@ -1401,6 +1379,15 @@ async function handleBrokerSync(req, res) {
 // 알려주기 위한 진단 엔드포인트. 이 IP 가 곧 토스가 보는 IP(동일 서버·NAT)라 정확하다.
 let __egressIpCache = null; // { ip, source, ts }
 async function handleBrokerEgressIp(req, res) {
+  // Vercel 함수는 나가는 IP 가 고정되어 있지 않다(고정 IP 는 유료 Pro 플랜의 별도 기능).
+  // 지금 조회한 IP 를 토스에 등록해도 다음 요청은 다른 IP 로 나갈 수 있으니 IP 를 안내하지 않는다.
+  if (IS_SERVERLESS) {
+    return reply(res, 200, {
+      ok: false,
+      dynamic: true,
+      error: '이 서버(Vercel)는 나가는 IP가 고정되어 있지 않아 토스 허용 IP에 등록할 수 없습니다. 토스 실전 연동은 고정 IP가 있는 서버에서만 됩니다.',
+    });
+  }
   const now = Date.now();
   if (__egressIpCache && (now - __egressIpCache.ts) < 6 * 60 * 60 * 1000) {
     return reply(res, 200, { ok: true, ip: __egressIpCache.ip, source: __egressIpCache.source, cached: true });
@@ -1426,16 +1413,45 @@ async function handleEvents(req, res) {
   if (req.method !== 'GET') {
     return reply(res, 403, { ok: false, error: 'public deployment: events are read-only' });
   }
-  const data = readJSON(EVENTS_FILE, { version: 2, events: [] });
+  let data = await loadEventsData();
+  if (IS_SERVERLESS) {
+    // 서버리스는 응답 뒤에 남은 작업이 끝까지 돈다는 보장이 없다. 그래서 오래됐으면
+    // **한 요청만**(Upstash 잠금) 기다려서 갱신하고, 나머지는 있는 값을 그대로 준다.
+    if (eventsStale(data.updatedAt) && await kvClaim('seed:events:refresh-lock', 600)) {
+      await refreshEvents();
+      data = await loadEventsData();
+    }
+  } else {
+    // 데이터가 오래됐으면(>1h) 백그라운드로 갱신 트리거. Render Free sleep 으로 6시간
+    // 인터벌이 못 돌아도 방문 시 self-heal 되게 한다. (응답은 기다리지 않음 — 다음 로드부터 반영)
+    maybeRefreshEvents(data.updatedAt);
+  }
   if (Array.isArray(data.events)) {
     for (const e of data.events) {
       if (e && e.category == null) e.category = inferCategory(e);
     }
   }
-  // 데이터가 오래됐으면(>1h) 백그라운드로 갱신 트리거. Render Free sleep 으로 6시간
-  // 인터벌이 못 돌아도 방문 시 self-heal 되게 한다. (응답은 기다리지 않음 — 다음 로드부터 반영)
-  maybeRefreshEvents(data.updatedAt);
   return reply(res, 200, { ok: true, ...data });
+}
+
+const EVENTS_KV_KEY = 'seed:events';
+
+/** 이벤트 목록. Upstash 에 있으면 그것(모든 인스턴스가 같은 값), 없으면 파일. */
+async function loadEventsData() {
+  if (upstashEnabled()) {
+    try {
+      const kv = await kvGetJSON(EVENTS_KV_KEY);
+      if (kv && Array.isArray(kv.events)) return kv;
+    } catch (e) {
+      logLine('warn', 'events.kv.read', { err: String(e) });   // 저장소 장애 → 파일로
+    }
+  }
+  return readJSON(EVENTS_FILE, { version: 2, events: [] });
+}
+
+function eventsStale(updatedAt) {
+  const ageMs = updatedAt ? (Date.now() - Date.parse(updatedAt)) : Infinity;
+  return !(ageMs < 60 * 60 * 1000);
 }
 
 // 주식 캘린더 — 큐레이션된 정적 일정 데이터. 읽기 전용이라 프로세스 수명 동안 메모리에 캐시한다.
@@ -1459,8 +1475,7 @@ async function handleMarketCalendar(req, res) {
 let eventsRefreshInFlight = false;
 let lastEventsRefreshAt = 0;
 function maybeRefreshEvents(updatedAt) {
-  const ageMs = updatedAt ? (Date.now() - Date.parse(updatedAt)) : Infinity;
-  if (ageMs < 60 * 60 * 1000) return;                       // 1시간 이내면 스킵
+  if (!eventsStale(updatedAt)) return;                       // 1시간 이내면 스킵
   if (eventsRefreshInFlight) return;
   if (Date.now() - lastEventsRefreshAt < 10 * 60 * 1000) return;  // 10분 내 재시도 방지
   eventsRefreshInFlight = true;
@@ -2082,6 +2097,13 @@ async function buildStockMaster() {
     } catch (e) {
       logLine('warn', 'master.write', { err: String(e) });
     }
+    if (upstashEnabled()) {
+      try {
+        await kvSetJSON(STOCK_MASTER_KV_KEY, { stocks: fetched, updatedAt: STOCK_MASTER.updatedAt });
+      } catch (e) {
+        logLine('warn', 'master.kv.write', { err: String(e) });
+      }
+    }
     logLine('info', 'master.refresh.ok', { count: n, fetched: fetched.length });
   } else {
     logLine('warn', 'master.refresh.fail', { fetched: fetched.length });
@@ -2089,6 +2111,24 @@ async function buildStockMaster() {
 }
 
 loadLocalStockMaster();
+
+// 서버리스: 매일 Cron(/api/cron/daily)이 만든 종목 마스터를 Upstash 에서 가져온다.
+// 인스턴스마다 처음 검색할 때 한 번, 이후 6시간마다 한 번. 실패하면 번들 목록으로 계속 검색된다.
+const STOCK_MASTER_KV_KEY = 'seed:stock-master';
+let _masterKvCheckedAt = 0;
+async function ensureStoredStockMaster() {
+  if (!IS_SERVERLESS || !upstashEnabled()) return;
+  if (Date.now() - _masterKvCheckedAt < 6 * 60 * 60 * 1000) return;
+  _masterKvCheckedAt = Date.now();
+  try {
+    const kv = await kvGetJSON(STOCK_MASTER_KV_KEY);
+    if (kv && Array.isArray(kv.stocks) && kv.stocks.length > 100 && kv.updatedAt !== STOCK_MASTER.updatedAt) {
+      installMaster(kv.stocks, kv.updatedAt);
+    }
+  } catch (e) {
+    logLine('warn', 'master.kv.read', { err: String(e) });
+  }
+}
 
 function mapNaverSearchItem(it) {
   if (!it) return null;
@@ -2197,6 +2237,7 @@ async function handleStockSearch(req, res) {
   //    대량으로 밀어넣으면 `pruneQuoteCache` 가 오래된 `__indices`·`__movers_kr` 를
   //    밀어내 아웃바운드가 오히려 더 늘어난다.
   if (rateLimited('stock-search', clientIp(req), 60)) return replyRateLimited(res);
+  await ensureStoredStockMaster();
   const url = new URL(req.url, 'http://x');
   const q = (url.searchParams.get('q') || '').trim();
   if (!q || q.length < 1 || q.length > 30) {
@@ -4248,6 +4289,13 @@ async function handleConfigStatus(req, res) {
       version: CRED_VERSION,
       ttlDays: Math.round(CRED_TTL_MS / (24 * 60 * 60 * 1000)),
     },
+    // 어디서 도는지, 공유 저장소가 붙었는지(값은 내보내지 않는다).
+    runtime: {
+      host: IS_SERVERLESS ? 'vercel' : (process.env.RENDER ? 'render' : 'node'),
+      kv: upstashEnabled(),
+      telegramMode: TG_WEBHOOK_MODE ? 'webhook' : 'polling',
+      cronSecretRequired: !!VERCEL_CRON_SECRET,
+    },
     ts: nowKST(),
   });
 }
@@ -4319,7 +4367,7 @@ async function handleKrxAuthCheck(req, res) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+async function requestHandler(req, res) {
   applySecurityHeaders(res);
   try {
     const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
@@ -4345,6 +4393,10 @@ const server = http.createServer(async (req, res) => {
     if (urlPath === '/api/stock-news')    return await handleStockNews(req, res);
     if (urlPath === '/api/stock-detail')  return await handleStockDetail(req, res);
     if (urlPath === '/api/news-push-now') return await handleNewsPushNow(req, res);
+    // Vercel Cron (vercel.json 의 crons). 서버리스에서 setInterval 을 대신한다.
+    if (urlPath.startsWith('/api/cron/'))  return await handleCron(req, res, urlPath);
+    // 텔레그램 웹훅 — 서버리스에서는 getUpdates 롱폴링을 쓸 수 없다.
+    if (urlPath === '/api/telegram/webhook') return await handleTelegramWebhook(req, res);
     if (urlPath === '/api/pension-flows') return await handlePensionFlows(req, res);
     if (urlPath === '/api/krx-pension-trading') return await handleKrxPensionTrading(req, res);
     if (urlPath === '/api/krx-pension-top-stocks') return await handleKrxPensionTopStocks(req, res);
@@ -4414,10 +4466,13 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(500);
     res.end('Server Error');
   }
-});
+}
+
+const server = http.createServer(requestHandler);
 
 // 공개 배포판은 외부 IP 에 바인딩해야 함 (Render 는 0.0.0.0 필수).
-server.listen(port, '0.0.0.0', () => {
+// Vercel 에서는 api/index.js 가 requestHandler 만 가져다 쓰므로 listen 하지 않는다.
+if (IS_MAIN) server.listen(port, '0.0.0.0', () => {
   console.log('');
   console.log('  ╔══════════════════════════════════════════╗');
   console.log('  ║   Seed (Liquid Ledger) — Public Edition   ║');
@@ -4430,12 +4485,18 @@ server.listen(port, '0.0.0.0', () => {
   console.log('');
 });
 
-process.on('unhandledRejection', (err) => {
-  logLine('error', 'unhandledRejection', { err: String(err && err.stack || err) });
-});
-process.on('uncaughtException', (err) => {
-  logLine('error', 'uncaughtException', { err: String(err && err.stack || err) });
-});
+if (IS_MAIN) {
+  process.on('unhandledRejection', (err) => {
+    logLine('error', 'unhandledRejection', { err: String(err && err.stack || err) });
+  });
+  process.on('uncaughtException', (err) => {
+    logLine('error', 'uncaughtException', { err: String(err && err.stack || err) });
+  });
+}
+
+// 백그라운드 주기 작업은 `node server.js` 로 띄운 상시 서버에서만 돈다.
+// 서버리스에서는 vercel.json 의 crons 가 /api/cron/* 을 불러 같은 일을 한다.
+const BACKGROUND_JOBS_ON = IS_MAIN && !IS_SERVERLESS;
 
 // ---------- 백그라운드 시세 자동 폴링 (공유 캐시 예열) ----------
 // 공개 인스턴스에서는 사용자별 티커를 알 수 없으므로, data/popular-tickers.json 목록의 시세를
@@ -4519,8 +4580,10 @@ async function autoPollQuotes() {
   }
 }
 
-setTimeout(autoPollQuotes, 5_000);
-setInterval(autoPollQuotes, AUTO_POLL_MS);
+if (BACKGROUND_JOBS_ON) {
+  setTimeout(autoPollQuotes, 5_000);
+  setInterval(autoPollQuotes, AUTO_POLL_MS);
+}
 
 // ---------- 경제 캘린더 자동 수집 (토스증권 공개 API) ----------
 // 토스증권이 토스인베스트 캘린더 페이지에서 공개로 노출하는 "이번 주 핵심 이벤트"
@@ -4632,24 +4695,34 @@ async function refreshEvents() {
       return;
     }
 
-    writeJSON(EVENTS_FILE, {
+    const payload = {
       version: 2,
       updatedAt: nowKST(),
       source: 'toss-invest-ai-key-events',
       events: chosen,
-    });
+    };
+    try { writeJSON(EVENTS_FILE, payload); } catch (e) {
+      logLine('warn', 'events.write', { err: String(e) });
+    }
+    if (upstashEnabled()) {
+      try { await kvSetJSON(EVENTS_KV_KEY, payload); } catch (e) {
+        logLine('warn', 'events.kv.write', { err: String(e) });
+      }
+    }
     logLine('info', 'events.refresh.ok', { count: chosen.length, upcoming: upcoming.length, first: chosen[0].date, last: chosen[chosen.length - 1].date });
   } catch (e) {
     logLine('error', 'events.refresh.fail', { err: String(e && e.stack || e) });
   }
 }
 
-setTimeout(refreshEvents, 10_000);
-setInterval(refreshEvents, EVENTS_REFRESH_MS);
+if (BACKGROUND_JOBS_ON) {
+  setTimeout(refreshEvents, 10_000);
+  setInterval(refreshEvents, EVENTS_REFRESH_MS);
 
-// 종목 마스터 — 부팅 직후 + 매일 1회 갱신.
-setTimeout(buildStockMaster, 3_000);
-setInterval(buildStockMaster, 24 * 60 * 60 * 1000);
+  // 종목 마스터 — 부팅 직후 + 매일 1회 갱신.
+  setTimeout(buildStockMaster, 3_000);
+  setInterval(buildStockMaster, 24 * 60 * 60 * 1000);
+}
 
 // ============================================================================
 // 기기 간 동기화 (Telegram 봇을 클라우드 저장소로)
@@ -4677,6 +4750,56 @@ const SYNC_MAX_PENDING = 500;               // 동시에 대기 가능한 페어
 const pendingPairs = new Map();             // code -> { createdAt, chatId? , userName? }
 let syncPollerActive = false;
 let syncPollerOffset = 0;
+
+// 서버리스에서는 getUpdates 롱폴링(요청 없이 계속 도는 루프)을 쓸 수 없다. 대신 텔레그램이
+// /api/telegram/webhook 으로 메시지를 밀어 주는 웹훅 방식을 쓴다.
+// 🔴 한 봇에서 웹훅과 getUpdates 는 같이 못 쓴다. 웹훅을 걸었으면 폴링 서버(Render)는
+//    멈춰 둬야 한다 — 폴링 서버는 부팅할 때 deleteWebhook 으로 웹훅을 지워 버린다.
+const TG_WEBHOOK_MODE = IS_SERVERLESS || (process.env.TELEGRAM_MODE || '').trim() === 'webhook';
+const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+
+// 페어링 대기열. 상시 서버는 프로세스 메모리(pendingPairs), 서버리스는 Upstash —
+// /api/sync/init 를 받은 인스턴스와 웹훅·확인 요청을 받는 인스턴스가 다를 수 있다.
+const PAIR_KV_PREFIX = 'seed:sync:pair:';
+function pairsInKv() { return TG_WEBHOOK_MODE && upstashEnabled(); }
+function pairTtlMs(pair) { return pair && pair.confirmCreatedAt ? SYNC_CONFIRM_TTL_MS : SYNC_PAIR_TTL_MS; }
+function pairExpired(pair, now = Date.now()) {
+  if (!pair) return true;
+  if (pair.confirmCreatedAt) return now - pair.confirmCreatedAt > SYNC_CONFIRM_TTL_MS;
+  return now - (pair.createdAt || 0) > SYNC_PAIR_TTL_MS;
+}
+async function pairGet(code) {
+  if (pairsInKv()) {
+    const p = await kvGetJSON(PAIR_KV_PREFIX + code);
+    return p && !pairExpired(p) ? p : null;
+  }
+  gcPendingPairs();
+  return pendingPairs.get(code) || null;
+}
+async function pairSet(code, pair) {
+  if (pairsInKv()) {
+    await kvSetJSON(PAIR_KV_PREFIX + code, pair, Math.ceil(pairTtlMs(pair) / 1000));
+    return;
+  }
+  pendingPairs.set(code, pair);
+}
+async function pairDel(code) {
+  if (pairsInKv()) { await kvDel(PAIR_KV_PREFIX + code); return; }
+  await pairDel(code);
+}
+/** 새 6자리 코드를 잡아 pair 를 넣는다. 못 잡으면 null. */
+async function pairReserve(pair) {
+  for (let i = 0; i < 20; i++) {
+    // 페어링 코드는 추측 가능하면 안 되므로 Math.random 대신 CSPRNG 를 쓴다.
+    const c = String(crypto.randomInt(100000, 1000000));
+    if (pairsInKv()) {
+      if (await kvSetNXJSON(PAIR_KV_PREFIX + c, pair, Math.ceil(SYNC_PAIR_TTL_MS / 1000))) return c;
+      continue;
+    }
+    if (!pendingPairs.has(c)) { pendingPairs.set(c, pair); return c; }
+  }
+  return null;
+}
 
 function tgPostJson(method, body) {
   return new Promise((resolve, reject) => {
@@ -4874,15 +4997,6 @@ async function authSync(req, res) {
   return claim.chatId;
 }
 
-function newPairCode() {
-  for (let i = 0; i < 20; i++) {
-    // 페어링 코드는 추측 가능하면 안 되므로 Math.random 대신 CSPRNG 를 쓴다.
-    const c = String(crypto.randomInt(100000, 1000000));
-    if (!pendingPairs.has(c)) return c;
-  }
-  return null;
-}
-
 function gcPendingPairs() {
   const now = Date.now();
   for (const [k, v] of pendingPairs) {
@@ -4894,6 +5008,49 @@ function gcPendingPairs() {
       if (now - v.createdAt > SYNC_PAIR_TTL_MS) pendingPairs.delete(k);
     }
   }
+}
+
+/**
+ * 텔레그램에서 들어온 메시지 1건 처리 — `/start link_<6자리>` 면 4자리 확인 코드를 보낸다.
+ * 롱폴링(상시 서버)과 웹훅(서버리스)이 같이 쓴다.
+ */
+async function handlePairingMessage(msg) {
+  if (!msg || !msg.text || !msg.chat) return;
+  const m = /^\/start\s+link_(\d{6})\b/.exec(msg.text);
+  if (!m) return;
+  const code = m[1];
+  const pair = await pairGet(code);
+  if (!pair) {
+    // 만료/잘못된 코드
+    try {
+      await tgPostJson('sendMessage', {
+        chat_id: msg.chat.id,
+        text: '⚠️ 페어링 코드가 만료됐거나 유효하지 않습니다. 앱에서 새 코드를 받아주세요.',
+      });
+    } catch {}
+    return;
+  }
+  pair.chatId = String(msg.chat.id);
+  pair.userName = msg.from?.first_name || msg.chat?.first_name || '';
+  pair.pairedAt = Date.now();
+  // 2단계: 4자리 확인 코드 발급 (어깨너머 도용 차단)
+  pair.confirmCode = String(crypto.randomInt(1000, 10000));
+  pair.confirmCreatedAt = Date.now();
+  pair.confirmAttempts = 0;
+  await pairSet(code, pair);
+  try {
+    await tgPostJson('sendMessage', {
+      chat_id: msg.chat.id,
+      text: `🔐 Seed Ledger 페어링 확인 코드\n\n*${pair.confirmCode}*\n\n앱에 이 4자리를 5분 안에 입력해주세요. 본인이 시작한 페어링이 아니라면 그냥 무시하시면 자동으로 폐기됩니다.`,
+      parse_mode: 'Markdown',
+    });
+  } catch (e) {
+    logLine('warn', 'tg.pair.confirm-send-fail', { err: String(e) });
+    // 메시지 못 보낸 경우 페어링 폐기 (사용자가 4자리 못 받음 → 입력 불가)
+    await pairDel(code);
+    return;
+  }
+  logLine('info', 'tg.pair.confirm-sent', { code, chatId: pair.chatId });
 }
 
 async function startPairingPoller() {
@@ -4911,43 +5068,7 @@ async function startPairingPoller() {
         });
         for (const u of (updates || [])) {
           if (u.update_id >= syncPollerOffset) syncPollerOffset = u.update_id + 1;
-          const msg = u.message;
-          if (!msg || !msg.text || !msg.chat) continue;
-          const m = /^\/start\s+link_(\d{6})\b/.exec(msg.text);
-          if (!m) continue;
-          const code = m[1];
-          const pair = pendingPairs.get(code);
-          if (!pair) {
-            // 만료/잘못된 코드
-            try {
-              await tgPostJson('sendMessage', {
-                chat_id: msg.chat.id,
-                text: '⚠️ 페어링 코드가 만료됐거나 유효하지 않습니다. 앱에서 새 코드를 받아주세요.',
-              });
-            } catch {}
-            continue;
-          }
-          pair.chatId = String(msg.chat.id);
-          pair.userName = msg.from?.first_name || msg.chat?.first_name || '';
-          pair.pairedAt = Date.now();
-          // 2단계: 4자리 확인 코드 발급 (어깨너머 도용 차단)
-          pair.confirmCode = String(crypto.randomInt(1000, 10000));
-          pair.confirmCreatedAt = Date.now();
-          pair.confirmAttempts = 0;
-          pendingPairs.set(code, pair);
-          try {
-            await tgPostJson('sendMessage', {
-              chat_id: msg.chat.id,
-              text: `🔐 Seed Ledger 페어링 확인 코드\n\n*${pair.confirmCode}*\n\n앱에 이 4자리를 5분 안에 입력해주세요. 본인이 시작한 페어링이 아니라면 그냥 무시하시면 자동으로 폐기됩니다.`,
-              parse_mode: 'Markdown',
-            });
-          } catch (e) {
-            logLine('warn', 'tg.pair.confirm-send-fail', { err: String(e) });
-            // 메시지 못 보낸 경우 페어링 폐기 (사용자가 4자리 못 받음 → 입력 불가)
-            pendingPairs.delete(code);
-            continue;
-          }
-          logLine('info', 'tg.pair.confirm-sent', { code, chatId: pair.chatId });
+          await handlePairingMessage(u.message);
         }
         gcPendingPairs();
       } catch (e) {
@@ -4970,13 +5091,47 @@ async function bootTelegram() {
     const me = await tgPostJson('getMe', {});
     TELEGRAM_BOT_USERNAME = me.username || '';
     // 다른 인스턴스가 webhook 을 걸어둔 적 있다면 폴링이 막혀서 충돌. 보장 차원에서 webhook 해제.
-    try { await tgPostJson('deleteWebhook', { drop_pending_updates: false }); } catch {}
+    // 웹훅 모드에서는 반대로 **지우면 안 된다**(그게 우리 수신 경로다).
+    if (!TG_WEBHOOK_MODE) {
+      try { await tgPostJson('deleteWebhook', { drop_pending_updates: false }); } catch {}
+    }
     logLine('info', 'sync.enabled', { bot: TELEGRAM_BOT_USERNAME });
   } catch (e) {
     logLine('error', 'sync.boot.fail', { err: String(e) });
   }
 }
-setTimeout(bootTelegram, 2000);
+if (BACKGROUND_JOBS_ON) setTimeout(bootTelegram, 2000);
+
+// POST /api/telegram/webhook — 텔레그램이 봇에 온 메시지를 밀어 준다(웹훅 모드).
+// setWebhook 때 넣은 secret_token 을 텔레그램이 X-Telegram-Bot-Api-Secret-Token 헤더로
+// 돌려준다. 이 값이 맞아야만 처리한다(fail-closed). 그 외에는 누구나 가짜 /start 를 보낼 수 있다.
+async function handleTelegramWebhook(req, res) {
+  if (req.method !== 'POST') return reply(res, 405, { ok: false, error: 'POST only' });
+  if (!SYNC_ENABLED) return reply(res, 503, { ok: false, error: 'sync-disabled' });
+  if (!TELEGRAM_WEBHOOK_SECRET) {
+    logLine('warn', 'tg.webhook.no-secret', {});
+    return reply(res, 503, { ok: false, error: 'webhook-secret-not-configured' });
+  }
+  const got = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+  let okSecret = false;
+  try {
+    const a = Buffer.from(got), b = Buffer.from(TELEGRAM_WEBHOOK_SECRET);
+    okSecret = a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch { okSecret = false; }
+  if (!okSecret) {
+    logLine('warn', 'tg.webhook.unauthorized', { ip: clientIp(req) });
+    return reply(res, 401, { ok: false, error: 'unauthorized' });
+  }
+  let update = null;
+  try { update = JSON.parse((await readBody(req, 256 * 1024)) || 'null'); } catch { update = null; }
+  // 처리 실패도 200 으로 답한다 — 텔레그램은 200 이 아니면 같은 업데이트를 계속 다시 보낸다.
+  try {
+    if (update && update.message) await handlePairingMessage(update.message);
+  } catch (e) {
+    logLine('warn', 'tg.webhook.handle', { err: String(e) });
+  }
+  return reply(res, 200, { ok: true });
+}
 
 // ---------- 일일 주식 뉴스 푸시 (매일 09:30 / 18:00 KST) ----------
 // 자산 포트폴리오 주식 뉴스(사이트에 표시되는 최신 뉴스)를 제목+요약으로 정리해
@@ -4988,7 +5143,10 @@ setTimeout(bootTelegram, 2000);
 const NEWS_BOT_TOKEN = (process.env.TELEGRAM_NEWS_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const NEWS_PUSH_CHAT_ID = (process.env.TELEGRAM_NEWS_CHAT_ID || '').trim();
 // 뉴스 메시지 하단에 항상 붙이는 사이트 주소. env 로 재정의 가능.
-const PUBLIC_SITE_URL = (process.env.PUBLIC_SITE_URL || 'https://seed-ledger.onrender.com').trim();
+// Vercel 은 운영 도메인을 VERCEL_PROJECT_PRODUCTION_URL(https:// 없이)로 넣어 준다.
+const PUBLIC_SITE_URL = (process.env.PUBLIC_SITE_URL
+  || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '')
+  || 'https://seed-ledger.onrender.com').trim();
 const NEWS_PUSH_ENABLED = !!(NEWS_BOT_TOKEN && NEWS_PUSH_CHAT_ID);
 // 발송 시각 (KST). { hour, minute } 객체 배열로 분 단위까지 지정.
 const NEWS_PUSH_SLOTS_KST = [
@@ -5022,7 +5180,13 @@ const NEWS_TRIGGER_GRACE_MIN = Math.max(5, Number(process.env.NEWS_TRIGGER_GRACE
 // 미설정이면 예전처럼 열려 있다 — 설정을 강제하면 갱신 전까지 뉴스가 끊기므로,
 // 잠그는 것은 사람이 GitHub Secret 을 넣은 뒤에 켜지도록 했다.
 const NEWS_CRON_SECRET = (process.env.NEWS_CRON_SECRET || '').trim();
-let lastNewsPushSlot = '';              // 중복 발송 방지 키 (YYYY-MM-DD:HH:MM)
+// 중복 발송 방지. 예전에는 `lastNewsPushSlot` 변수 하나(프로세스 메모리)였다 — Render 가
+// 잠들었다 깨면 지워지고, 서버리스처럼 인스턴스가 여럿이면 서로 모른다. 이제는 slot 키
+// (YYYY-MM-DD:HH:MM)를 Upstash 에 SET NX 로 선점한다. Upstash 가 없으면 프로세스 메모리.
+const NEWS_SLOT_KV_PREFIX = 'seed:newsslot:';
+const NEWS_SLOT_TTL_SEC = 3 * 24 * 60 * 60;
+function claimNewsSlot(key) { return kvClaim(NEWS_SLOT_KV_PREFIX + key, NEWS_SLOT_TTL_SEC); }
+function releaseNewsSlot(key) { return kvRelease(NEWS_SLOT_KV_PREFIX + key); }
 let lastManualNewsPush = 0;             // 수동 트리거 쿨다운용 타임스탬프
 
 /**
@@ -5210,11 +5374,90 @@ function newsPushTick() {
   const slot = currentNewsSlot(parts);
   if (!slot) return;
   const key = slotKey(parts.date, slot);
-  if (key === lastNewsPushSlot) return;
-  lastNewsPushSlot = key;   // slot 선점 (GitHub Actions HTTP 트리거와 중복 발송 방지)
-  sendDailyNews('scheduled')
-    .then((ok) => { if (!ok) lastNewsPushSlot = ''; })  // 실패 시 해제 → 다음 트리거 재시도
-    .catch((e) => { lastNewsPushSlot = ''; logLine('error', 'newspush.tick.fail', { err: String(e) }); });
+  // slot 선점 (GitHub Actions HTTP 트리거와 중복 발송 방지). 실패 시 해제 → 다음 트리거 재시도.
+  claimNewsSlot(key)
+    .then(async (got) => {
+      if (!got) return;
+      const ok = await sendDailyNews('scheduled');
+      if (!ok) await releaseNewsSlot(key);
+    })
+    .catch(async (e) => {
+      await releaseNewsSlot(key);
+      logLine('error', 'newspush.tick.fail', { err: String(e) });
+    });
+}
+
+/** 정해진 slot 으로 1회 발송. 이미 나간 slot 이면 건너뛴다(외부 트리거·Cron 공용). */
+async function runScheduledNews(matched, reason) {
+  const key = slotKey(matched.date, matched.slot);
+  if (!(await claimNewsSlot(key))) {
+    return { status: 200, body: { ok: true, skipped: 'already-sent', slot: key } };
+  }
+  let sent = false;
+  try { sent = await sendDailyNews(reason); }
+  finally { if (!sent) await releaseNewsSlot(key); }
+  return { status: sent ? 200 : 502, body: { ok: sent, slot: key } };
+}
+
+// Vercel Hobby 의 Cron 은 "그 UTC 시각의 1시간 안 아무 때"에 실행된다. 09:30 slot 을
+// `30 0 * * *` 로 걸어도 09:00~09:59 사이에 올 수 있다. slot 보다 **먼저** 오면
+// triggerSlot 은 전날 저녁 slot 으로 보고 유예 밖이라 건너뛰므로, Cron 경로에서만
+// slot 30분 전부터 그 slot 으로 인정한다. (외부 트리거 `?scheduled=1` 은 예전 그대로.)
+const NEWS_CRON_EARLY_MIN = 30;
+function cronSlot(parts, earlyMin = NEWS_CRON_EARLY_MIN) {
+  const nowMin = parts.hour * 60 + parts.minute;
+  for (const s of NEWS_PUSH_SLOTS_KST) {
+    const ahead = (s.hour * 60 + s.minute) - nowMin;
+    if (ahead > 0 && ahead <= earlyMin) return { slot: s, date: parts.date };
+  }
+  return triggerSlot(parts);
+}
+
+// ---------- Vercel Cron ----------
+// Vercel 은 Cron 요청에 `Authorization: Bearer <CRON_SECRET>` 를 붙인다(CRON_SECRET 환경변수를
+// 넣었을 때만). fail-closed — 비밀이 없으면 아무것도 하지 않고 503.
+const VERCEL_CRON_SECRET = (process.env.CRON_SECRET || '').trim();
+
+function vercelCronAuthOk(req) {
+  const m = /^Bearer\s+(.+)$/i.exec(String(req.headers['authorization'] || ''));
+  const got = m ? m[1].trim() : '';
+  if (!got || !VERCEL_CRON_SECRET) return false;
+  try {
+    const a = Buffer.from(got), b = Buffer.from(VERCEL_CRON_SECRET);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch { return false; }
+}
+
+async function handleCron(req, res, urlPath) {
+  if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
+  if (!VERCEL_CRON_SECRET) {
+    logLine('warn', 'cron.no-secret', { path: urlPath });
+    return reply(res, 503, { ok: false, error: 'cron-secret-not-configured', hint: 'Vercel 환경변수 CRON_SECRET 을 넣으세요.' });
+  }
+  if (!vercelCronAuthOk(req)) {
+    logLine('warn', 'cron.unauthorized', { path: urlPath, ip: clientIp(req) });
+    return reply(res, 401, { ok: false, error: 'unauthorized' });
+  }
+  const job = urlPath.slice('/api/cron/'.length);
+
+  // 뉴스 — am/pm 두 개로 나눈 건 Cron 항목이 하나에 시각 하나라서다. 어느 slot 인지는 시계로 정한다.
+  if (job === 'news-am' || job === 'news-pm') {
+    if (!NEWS_PUSH_ENABLED) return reply(res, 503, { ok: false, error: !NEWS_BOT_TOKEN ? 'no-token' : 'no-chat-id' });
+    const matched = cronSlot(kstClockParts());
+    if (!matched) return reply(res, 200, { ok: true, skipped: 'outside-window' });
+    const r = await runScheduledNews(matched, `vercel-cron:${job}`);
+    return reply(res, r.status, r.body);
+  }
+
+  // 하루 한 번 — 상시 서버에서 setInterval 이 하던 이벤트·종목 마스터 갱신.
+  if (job === 'daily') {
+    const t0 = Date.now();
+    const [ev, ms] = await Promise.allSettled([refreshEvents(), buildStockMaster()]);
+    logLine('info', 'cron.daily', { ms: Date.now() - t0, events: ev.status, master: ms.status });
+    return reply(res, 200, { ok: true, job, ms: Date.now() - t0 });
+  }
+
+  return reply(res, 404, { ok: false, error: 'unknown-job' });
 }
 
 // 🔴 테스트에서는 스케줄러를 띄우지 않는다.
@@ -5287,14 +5530,8 @@ async function handleNewsPushNow(req, res) {
         hint: `발송 slot 기준 ${NEWS_TRIGGER_GRACE_MIN}분 유예 밖입니다.`,
       });
     }
-    const key = slotKey(matched.date, matched.slot);
-    if (key === lastNewsPushSlot) {
-      return reply(res, 200, { ok: true, skipped: 'already-sent', slot: key });
-    }
-    lastNewsPushSlot = key;   // slot 선점 (in-process 틱과 중복 방지)
-    const sent = await sendDailyNews('scheduled-http');
-    if (!sent) lastNewsPushSlot = '';   // 실패 시 해제 → 다음 트리거 재시도
-    return reply(res, sent ? 200 : 502, { ok: sent, slot: key });
+    const r = await runScheduledNews(matched, 'scheduled-http');
+    return reply(res, r.status, r.body);
   }
 
   // ⚠️ 여기부터는 **수동 발송** 경로다.
@@ -5384,6 +5621,75 @@ async function upstashCmd(args) {
   try { j = JSON.parse(r.body); } catch { throw new Error('upstash parse'); }
   if (j.error) throw new Error(`upstash: ${j.error}`);
   return j.result;
+}
+
+// ---------- 공유 저장소 (Upstash 있으면 Redis, 없으면 이 프로세스 메모리) ----------
+// 서버리스에서는 인스턴스끼리 메모리를 나누지 않는다. 여러 요청·인스턴스가 함께 봐야 하는
+// 값(뉴스 slot · 페어링 · 이벤트 · 종목 마스터)은 여기를 거친다.
+const _memKv = new Map();   // key -> { v: string, exp: ms|0 }
+
+function memKvGet(key) {
+  const e = _memKv.get(key);
+  if (!e) return null;
+  if (e.exp && e.exp < Date.now()) { _memKv.delete(key); return null; }
+  return e.v;
+}
+function memKvSet(key, v, ttlSec) {
+  _memKv.set(key, { v, exp: ttlSec ? Date.now() + ttlSec * 1000 : 0 });
+  if (_memKv.size > 2000) {
+    const now = Date.now();
+    for (const [k, e] of _memKv) if (e.exp && e.exp < now) _memKv.delete(k);
+  }
+}
+
+async function kvGetJSON(key) {
+  const raw = upstashEnabled() ? await upstashCmd(['GET', key]) : memKvGet(key);
+  if (raw == null) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+async function kvSetJSON(key, obj, ttlSec) {
+  const raw = JSON.stringify(obj);
+  if (!upstashEnabled()) { memKvSet(key, raw, ttlSec); return; }
+  await upstashCmd(ttlSec ? ['SET', key, raw, 'EX', String(ttlSec)] : ['SET', key, raw]);
+}
+
+/** 키가 없을 때만 쓴다. 썼으면 true. */
+async function kvSetNXJSON(key, obj, ttlSec) {
+  const raw = JSON.stringify(obj);
+  if (!upstashEnabled()) {
+    if (memKvGet(key) != null) return false;
+    memKvSet(key, raw, ttlSec);
+    return true;
+  }
+  const r = await upstashCmd(['SET', key, raw, 'NX', 'EX', String(ttlSec)]);
+  return r === 'OK';
+}
+
+async function kvDel(key) {
+  if (!upstashEnabled()) { _memKv.delete(key); return; }
+  await upstashCmd(['DEL', key]);
+}
+
+/**
+ * 한 번만 해야 하는 일(뉴스 발송 · 이벤트 갱신)의 선점. 선점했으면 true.
+ * 저장소 장애로 뉴스가 통째로 끊기는 것보다 드물게 두 번 나가는 쪽이 낫다고 보고,
+ * Upstash 가 실패하면 이 프로세스 메모리로 대신한다.
+ */
+async function kvClaim(key, ttlSec) {
+  try {
+    return await kvSetNXJSON(key, Date.now(), ttlSec);
+  } catch (e) {
+    logLine('warn', 'kv.claim.fallback', { key, err: String(e) });
+    if (memKvGet(key) != null) return false;
+    memKvSet(key, '1', ttlSec);
+    return true;
+  }
+}
+
+async function kvRelease(key) {
+  try { await kvDel(key); } catch (e) { logLine('warn', 'kv.release', { key, err: String(e) }); }
+  _memKv.delete(key);
 }
 
 async function loadNotices() {
@@ -5485,6 +5791,8 @@ async function handleNotices(req, res) {
 // ---------- /api/sync/* 핸들러 ----------
 
 async function handleSyncStatus(req, res) {
+  // 서버리스는 부팅 시 bootTelegram 을 돌리지 않으므로 처음 물어볼 때 봇 이름을 채운다.
+  if (SYNC_ENABLED && !TELEGRAM_BOT_USERNAME) { try { await bootTelegram(); } catch {} }
   return reply(res, 200, {
     ok: true,
     enabled: SYNC_ENABLED,
@@ -5498,20 +5806,24 @@ async function handleSyncInit(req, res) {
   // 페어링 시작은 사람이 하는 일이라 드물다. 무제한이면 pendingPairs 가 메모리에 계속 쌓이고
   // gcPendingPairs 가 매 요청 전체를 훑으므로 CPU 도 같이 먹힌다.
   if (rateLimited('sync-init', clientIp(req), 5)) return replyRateLimited(res);
+  // 서버리스는 인스턴스끼리 메모리를 나누지 않아 페어링 대기열을 Upstash 에 둬야 한다.
+  if (IS_SERVERLESS && !upstashEnabled()) {
+    return reply(res, 503, { ok: false, error: 'sync-needs-kv', hint: '서버에 KV_REST_API_URL/KV_REST_API_TOKEN(Upstash)이 설정되지 않음.' });
+  }
   if (!TELEGRAM_BOT_USERNAME) {
     try { await bootTelegram(); } catch {}
     if (!TELEGRAM_BOT_USERNAME) return reply(res, 503, { ok: false, error: 'bot-not-ready' });
   }
   gcPendingPairs();
   // 전역 상한 — 한 IP 를 우회해도(분산 요청) 맵이 무한히 커지지 않게 막는 2차 방어선.
-  if (pendingPairs.size >= SYNC_MAX_PENDING) {
+  // (Upstash 에 둘 때는 키마다 만료가 걸려 있어 저절로 비워진다.)
+  if (!pairsInKv() && pendingPairs.size >= SYNC_MAX_PENDING) {
     logLine('warn', 'sync.init.pending-full', { size: pendingPairs.size });
     return reply(res, 503, { ok: false, error: 'too-many-pending', hint: '잠시 후 다시 시도해주세요.' });
   }
-  const code = newPairCode();
+  const code = await pairReserve({ createdAt: Date.now() });
   if (!code) return reply(res, 503, { ok: false, error: 'too-many-pending' });
-  pendingPairs.set(code, { createdAt: Date.now() });
-  startPairingPoller().catch(() => {});
+  if (!TG_WEBHOOK_MODE) startPairingPoller().catch(() => {});
   return reply(res, 200, {
     ok: true,
     code,
@@ -5530,8 +5842,7 @@ async function handleSyncCheck(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const code = url.searchParams.get('code') || '';
   if (!/^\d{6}$/.test(code)) return reply(res, 400, { ok: false, error: 'bad-code' });
-  gcPendingPairs();
-  const pair = pendingPairs.get(code);
+  const pair = await pairGet(code);
   if (!pair) return reply(res, 404, { ok: false, error: 'expired' });
   if (!pair.chatId) {
     // 1단계 대기 — 텔레그램에서 /start 아직 안 누름
@@ -5552,7 +5863,7 @@ async function handleSyncCheck(req, res) {
   //  4자리를 못 보내면 페어를 지운다.)
   // 예전에는 여기서 4자리 확인을 건너뛰고 cred 를 바로 내줬는데 — 그 분기가 살아나면
   // 6자리만 맞히면 계정이 넘어간다. 확인 단계를 우회하는 경로는 남겨두지 않는다.
-  pendingPairs.delete(code);
+  await pairDel(code);
   logLine('warn', 'sync.check.inconsistent-pair', { code });
   return reply(res, 409, { ok: false, error: 'inconsistent-pair', hint: '페어링을 다시 시작해주세요.' });
 }
@@ -5574,21 +5885,20 @@ async function handleSyncConfirm(req, res) {
   if (!/^\d{6}$/.test(code)) return reply(res, 400, { ok: false, error: 'bad-code' });
   if (!/^\d{4}$/.test(confirm)) return reply(res, 400, { ok: false, error: 'bad-confirm-format' });
 
-  gcPendingPairs();
-  const pair = pendingPairs.get(code);
+  const pair = await pairGet(code);
   if (!pair || !pair.confirmCode) {
     return reply(res, 404, { ok: false, error: 'no-pending-confirm' });
   }
   // 만료 (gc 가 잡지 못한 경계 케이스)
   if (Date.now() - pair.confirmCreatedAt > SYNC_CONFIRM_TTL_MS) {
-    pendingPairs.delete(code);
+    await pairDel(code);
     return reply(res, 410, { ok: false, error: 'confirm-expired' });
   }
   pair.confirmAttempts = (pair.confirmAttempts || 0) + 1;
 
   // 일치
   if (confirm === pair.confirmCode) {
-    pendingPairs.delete(code);
+    await pairDel(code);
     const cred = signCred(pair.chatId);
     // 텔레그램에 완료 알림 (실패해도 cred 는 발급)
     tgPostJson('sendMessage', {
@@ -5607,7 +5917,7 @@ async function handleSyncConfirm(req, res) {
 
   // 불일치
   if (pair.confirmAttempts >= SYNC_CONFIRM_MAX_ATTEMPTS) {
-    pendingPairs.delete(code);
+    await pairDel(code);
     tgPostJson('sendMessage', {
       chat_id: pair.chatId,
       text: '⚠️ Seed Ledger 페어링 시도 3회를 초과해 폐기됐습니다. 앱에서 다시 시작해주세요.',
@@ -5615,7 +5925,7 @@ async function handleSyncConfirm(req, res) {
     logLine('warn', 'tg.confirm.too-many', { code, chatId: pair.chatId });
     return reply(res, 429, { ok: false, error: 'too-many-attempts' });
   }
-  pendingPairs.set(code, pair);
+  await pairSet(code, pair);
   return reply(res, 200, {
     ok: false,
     error: 'wrong-code',
@@ -5762,3 +6072,11 @@ async function handleSyncDisconnect(req, res) {
   } catch {}
   return reply(res, 200, { ok: true });
 }
+
+// Vercel(api/index.js)과 테스트가 쓰는 진입점. `node server.js` 실행에는 영향이 없다.
+module.exports = {
+  requestHandler,
+  server,
+  // 테스트용
+  _test: { triggerSlot, cronSlot, kstClockParts, slotKey, NEWS_PUSH_SLOTS_KST },
+};

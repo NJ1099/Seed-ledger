@@ -48,6 +48,13 @@ Node 는 `pdf-parse` 가 요구하는 **20.16 이상(21 제외) 또는 22.3 이�
 
 `PORT` 환경변수는 Render 가 자동 주입하므로 건드리지 않는다.
 
+## Vercel 로 배포
+
+`vercel.json` 이 들어 있어 Vercel 에서 이 저장소를 가져오면 그대로 뜬다. 서버는
+`api/index.js` 함수로 돌고, 주기 작업은 Vercel Cron, 텔레그램 동기화는 웹훅으로 바뀐다.
+Upstash(무료)와 `CRON_SECRET` 이 꼭 필요하다. 달라지는 점·한계·전환 순서는
+[docs/vercel-migration.md](docs/vercel-migration.md) 참고.
+
 ## 데이터 아키텍처
 
 ```

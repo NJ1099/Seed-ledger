@@ -183,8 +183,9 @@ test('scheduled=1 의 시크릿 검사는 fail-closed 다 (소스 단언)', asyn
   assert.ok(guard < check, '가드가 cronSecretOk 검사보다 뒤에 있다 — 순서가 뒤집혔다');
 
   // 가드가 발송보다 앞에 있어야 한다. 뒤로 가면 시크릿 없이도 발송에 닿는다.
-  const send = src.indexOf("sendDailyNews('scheduled-http')");
-  assert.notEqual(send, -1, "sendDailyNews('scheduled-http') 호출을 찾지 못했다");
+  // 발송은 runScheduledNews 가 slot 을 선점한 뒤 한다(Vercel Cron 과 같은 경로).
+  const send = src.indexOf("runScheduledNews(matched, 'scheduled-http')");
+  assert.notEqual(send, -1, "runScheduledNews(matched, 'scheduled-http') 호출을 찾지 못했다");
   assert.ok(guard < send, '시크릿 가드가 발송 호출보다 뒤에 있다 — 무인증 발송 경로다');
 
   // 옛 fail-open 형태가 되살아나지 않았는지.
