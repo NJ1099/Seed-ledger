@@ -8,7 +8,7 @@
   ],
   "functions": {
     "api/index.js": {
-      "includeFiles": "data/**",
+      "includeFiles": "{data/**,node_modules/@napi-rs/**}",
       "maxDuration": 60
     }
   },
