@@ -38,6 +38,12 @@ after(() => new Promise((r) => srv.close(r)));
 // ── vercel.json ───────────────────────────────────────────
 const vercel = JSON.parse(readFileSync(path.join(ROOT, 'vercel.json'), 'utf8'));
 
+test('Vercel 프레임워크 자동 감지를 끈다(Other)', () => {
+  // 감지에 맡기면 "node" 프리셋이 public/app.js(브라우저 코드)를 서버 진입점으로 잡아
+  // 모든 요청이 FUNCTION_INVOCATION_FAILED 가 됐다(2026-12-20 첫 배포).
+  assert.ok('framework' in vercel && vercel.framework === null);
+});
+
 test('vercel.json 의 CSP 가 server.js 와 같다', () => {
   const h = vercel.headers.flatMap((x) => x.headers).find((x) => x.key === 'Content-Security-Policy');
   assert.equal(h.value, CONTENT_SECURITY_POLICY);
