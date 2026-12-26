@@ -14,11 +14,11 @@ jobs:
   push-news:
     runs-on: ubuntu-latest
     # 서버 주소. Vercel 로 옮기면 repo 의 Actions 변수 SEED_BASE_URL 에 새 주소를 넣는다
-    # (Settings › Secrets and variables › Actions › Variables). 비어 있으면 예전 Render 주소.
+    # (Settings › Secrets and variables › Actions › Variables). 비어 있으면 Vercel 운영 주소.
     # Vercel 에서는 Vercel Cron 이 같은 일을 하고, 이 워크플로는 예비로 남는다 —
     # 서버가 slot 을 Upstash 에 선점하므로 둘 다 불러도 한 번만 나간다.
     env:
-      BASE_URL: ${{ vars.SEED_BASE_URL || 'https://seed-ledger.onrender.com' }}
+      BASE_URL: ${{ vars.SEED_BASE_URL || 'https://seed-ledger-six.vercel.app' }}
     steps:
       # Render Free cold start 대비 — 먼저 깨운다 (실패해도 무시).
       # 429 는 앱이 아니라 Render 앞단이 낸다(/healthz 는 앱이 항상 200). 2026-12-19 두 회차가

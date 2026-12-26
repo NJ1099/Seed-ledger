@@ -49,6 +49,11 @@ Vercel 에서 **새로 꼭 필요한 값**:
 넣지 말 것: `PORT`, `TRUSTED_PROXY_HOPS`(Vercel 을 알아서 감지), `NODE_ENV`.
 `PUBLIC_SITE_URL` 은 비워 두면 Vercel 운영 도메인을 쓴다.
 
+## 진행 상황 (2026-12-26)
+
+Vercel 운영 주소는 https://seed-ledger-six.vercel.app 이다. 환경변수 입력·main 합치기·
+Render 일시정지까지 끝났고, 텔레그램 웹훅만 사람이 직접 건다.
+
 ## 전환 순서 (사람이 직접)
 
 1. Upstash 준비 — Render 에 쓰던 값이 있으면 그대로, 없으면 Upstash 에서 무료 Redis 를 만든다.

@@ -4176,7 +4176,7 @@ const PORTFOLIO_POST = `🌱 종잣돈 — 내 자산 포트폴리오를 한눈�
 "데이터는 내 브라우저에만"
 회원가입 없이 바로 사용. 자산 데이터는 서버에 저장하지 않고 브라우저(localStorage)에만 보관. 텔레그램 2단계 인증으로 기기 간 동기화는 선택.
 
-👉 지금 바로: https://seed-ledger.onrender.com
+👉 지금 바로: https://seed-ledger-six.vercel.app
 
 #종잣돈 #자산관리 #포트폴리오 #주식 #코인 #핀테크 #무료`;
 

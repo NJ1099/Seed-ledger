@@ -5146,7 +5146,7 @@ const NEWS_PUSH_CHAT_ID = (process.env.TELEGRAM_NEWS_CHAT_ID || '').trim();
 // Vercel 은 운영 도메인을 VERCEL_PROJECT_PRODUCTION_URL(https:// 없이)로 넣어 준다.
 const PUBLIC_SITE_URL = (process.env.PUBLIC_SITE_URL
   || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '')
-  || 'https://seed-ledger.onrender.com').trim();
+  || 'https://seed-ledger-six.vercel.app').trim();
 const NEWS_PUSH_ENABLED = !!(NEWS_BOT_TOKEN && NEWS_PUSH_CHAT_ID);
 // 발송 시각 (KST). { hour, minute } 객체 배열로 분 단위까지 지정.
 const NEWS_PUSH_SLOTS_KST = [
