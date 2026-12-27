@@ -5459,7 +5459,9 @@ function schedulePolling() {
   setInterval(tick, 15_000);
   // 탭으로 돌아오면 그동안 멈춰 있던 만큼 즉시 한 번 따라잡는다.
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) tick();
+    if (document.hidden) return;
+    tick();
+    resumeStockRefresh();
   });
 }
 
@@ -6517,6 +6519,7 @@ function stockTimeAgo(iso) {
 // 화면이 매번 '불러오는 중…' 으로 되돌아가며 깜빡인다.
 let _stockLoadedAt = 0;
 const STOCK_RELOAD_MIN_GAP = 60 * 1000;
+const STOCK_REFRESH_MS = 5 * 60 * 1000;
 
 function renderStock() {
   setupKimpToggle();
@@ -6541,23 +6544,41 @@ function renderStock() {
   setupFlowsRange();
   setupKrxPensionRange();
   setupPensionRange();
-  // 5분 폴링 (연기금은 24h TTL, hyperliquid 는 30s TTL — 같이 호출해도 캐시가 흡수)
   stopStockRefresh();
+  startStockRefresh();
+}
+function startStockRefresh() {
+  // 5분 폴링 (연기금은 24h TTL, hyperliquid 는 30s TTL — 같이 호출해도 캐시가 흡수)
   // 사이드카 전용 60초 틱 (발동 시각 빠른 반영)
-  state.sidecarTimer = setInterval(() => { if (state.tab === 'stock') loadSidecar(); }, 60 * 1000);
+  state.sidecarTimer = setInterval(() => { if (state.tab === 'stock' && !document.hidden) loadSidecar(); }, 60 * 1000);
   state.stockRefreshTimer = setInterval(() => {
-    if (state.tab === 'stock') {
-      _stockLoadedAt = Date.now();
-      loadIndices();
-      loadSidecar();
-      loadCryptoIndicators();
-      loadNightFutures();
-      loadMovers();
-      loadNews();
-      const el2 = $('#stock-updated-at');
-      if (el2) el2.textContent = `${nowKSTDisplay()} 갱신`;
-    }
-  }, 5 * 60 * 1000);
+    if (state.tab === 'stock' && !document.hidden) refreshStock();
+  }, STOCK_REFRESH_MS);
+}
+function refreshStock() {
+  _stockLoadedAt = Date.now();
+  loadIndices();
+  loadSidecar();
+  loadCryptoIndicators();
+  loadNightFutures();
+  loadMovers();
+  loadNews();
+  const el = $('#stock-updated-at');
+  if (el) el.textContent = `${nowKSTDisplay()} 갱신`;
+}
+// 숨어 있던 탭으로 돌아왔을 때: 사이드카는 바로, 나머지는 주기를 넘긴 것만 한 번 읽는다.
+function resumeStockRefresh() {
+  if (!state.stockRefreshTimer) return; // 주식 탭이 아니거나 아직 첫 로드 전
+  if (Date.now() - _stockLoadedAt >= STOCK_REFRESH_MS) {
+    refreshStock();
+    // 타이머도 지금부터 다시 센다. 안 그러면 곧바로 또 부를 수 있다.
+    clearInterval(state.stockRefreshTimer);
+    clearInterval(state.sidecarTimer);
+    startStockRefresh();
+  } else {
+    loadSidecar();
+  }
+  if (state.flowsTicker) tickFlows();
 }
 function stopStockRefresh() {
   if (state.stockRefreshTimer) {
@@ -7573,14 +7594,16 @@ function updateFlowsRefreshNote() {
 // 1분 간격 틱 — 카운트다운 표시 + 시간 지나면 자동 갱신.
 function ensureFlowsTicker() {
   if (state.flowsTicker) return;
-  state.flowsTicker = setInterval(() => {
-    if (state.tab !== 'stock') return; // 다른 탭이면 쉬었다가, 돌아오면 재개
-    if (Date.now() >= (state.flowsNextRefreshAt || 0)) {
-      loadKrxInvestorFlows(); // 내부에서 다음 예약 + 노트 갱신
-    } else {
-      updateFlowsRefreshNote();
-    }
-  }, 60 * 1000);
+  state.flowsTicker = setInterval(tickFlows, 60 * 1000);
+}
+function tickFlows() {
+  if (state.tab !== 'stock' || document.hidden) return; // 다른 탭·숨은 탭이면 쉬었다가, 돌아오면 재개
+  if (Date.now() >= (state.flowsNextRefreshAt || 0)) {
+    state.flowsNextRefreshAt = Date.now() + FLOWS_REFRESH_MS; // 응답 전에 탭을 또 오가도 겹쳐 부르지 않게
+    loadKrxInvestorFlows(); // 내부에서 다음 예약 + 노트 갱신
+  } else {
+    updateFlowsRefreshNote();
+  }
 }
 function stopFlowsTicker() {
   if (state.flowsTicker) {
