@@ -323,9 +323,13 @@ async function readBodyBytes(req, maxBytes = 20 * 1024 * 1024) {
     req.on('error', (e) => { if (!aborted) reject(e); });
   });
 }
-function reply(res, code, obj) {
+// cdnTtlMs: 모두에게 같은 공개 데이터의 성공 응답에만 준다. CDN 이 신선(절반)+갱신 중 재사용(절반)을
+// 합쳐 이 시간까지만 들고 있고, 브라우저는 저장하지 않는다(max-age=0).
+function reply(res, code, obj, cdnTtlMs = 0) {
+  const half = Math.floor(cdnTtlMs / 2000);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
+    ...(half > 0 && { 'Cache-Control': `public, max-age=0, s-maxage=${half}, stale-while-revalidate=${half}` }),
     // 동일 도메인 인스턴스이므로 CORS 는 기본 off. 필요 시 주석 해제.
     // 'Access-Control-Allow-Origin': '*',
   });
@@ -682,7 +686,11 @@ async function fetchNaverHistory(code, range) {
   return out;
 }
 
+// 서버 메모리 캐시가 없는 경로라, 같은 야후 값을 쓰는 지수·미국 주식 시세 TTL(60초)에 맞춘다.
+const HISTORY_CDN_TTL = 60_000;
+
 async function handleHistory(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   // 이 핸들러는 캐시가 없어 **매 호출이 곧 야후·업비트 호출**이다(ticker×range×type 조합 무제한).
   if (rateLimited('history', clientIp(req), 60)) return replyRateLimited(res);
@@ -745,7 +753,7 @@ async function handleHistory(req, res) {
     currency: result.currency || 'USD',
     source: result.source || 'yahoo',
     points: result.points || [],
-  });
+  }, result.points?.length ? HISTORY_CDN_TTL : 0);
 }
 
 async function fetchYahoo(symbols) {
@@ -1529,11 +1537,12 @@ function getStockCacheEntry(key, ttl) {
 }
 
 async function handleIndices(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const cacheKey = '__indices';
   const { entry, stale } = getStockCacheEntry(cacheKey, STOCK_TAB_TTL.indices);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, STOCK_TAB_TTL.indices);
   }
   const symbols = STOCK_INDICES.map(i => i.symbol);
   const yahoo = await fetchYahoo(symbols);
@@ -1566,7 +1575,7 @@ async function handleIndices(req, res) {
     logLine('warn', 'indices.fail', { reason: 'all-symbols-failed' });
     if (entry) return reply(res, 200, { ok: true, ...entry.payload, cached: true, stale: true });
   }
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, okCount ? STOCK_TAB_TTL.indices : 0);
 }
 
 // ---------- 사이드카 (코스피·코스닥 사이드카 발동/해제 실시간 추적) ----------
@@ -1574,7 +1583,8 @@ async function handleIndices(req, res) {
 // 공개 JSON 피드가 없어, 발동 즉시 보도되는 네이버 뉴스(연합/머투 등 "[속보] … 매도 사이드카 발동")를
 // 파싱해 실시간 판정한다. 현물 지수(^KS11/^KQ11) 등락률은 베이시스 차이로 실제 발동을 놓치므로
 // 판정 기준이 아니라 보조(툴팁 컨텍스트)로만 사용한다.
-let _sidecarCache = { ts: 0, payload: null };
+let _sidecarCache = { ts: 0, payload: null, cdnTtl: 0 };
+const SIDECAR_TTL = 30_000;
 let _sidecarLatch = { date: null, trigger: null };   // 뉴스 일시 누락 대비 메모리 래치
 const SIDECAR_WINDOW_MIN = 6;                          // 발동 후 active 로 보는 시간(5분 + 버퍼)
 
@@ -1597,18 +1607,17 @@ function isoToKstParts(iso) {
 // 1차 네이버 OpenAPI(키 필요) → 키 없거나 빈 결과면 2차 Google News RSS(키 불필요)로 폴백.
 async function fetchSidecarNewsEvents(todayKST) {
   let items = null;
-  let available = false;
   // 1차: 네이버 OpenAPI (NAVER_CLIENT_ID/SECRET 있을 때만 non-null)
   try { items = await fetchNaverOpenApiNews('사이드카', 30); } catch { items = null; }
-  if (items != null) available = true;
   // 2차: 키 미설정/빈 결과 → Google News RSS (키 불필요)
   if (!items || !items.length) {
     try {
       const g = await fetchGoogleNewsRss('사이드카', 30);
-      if (Array.isArray(g)) { items = g; available = true; }
+      if (Array.isArray(g)) items = g;
     } catch {}
   }
-  if (!items || !items.length) return { available, events: [] };
+  // 조회 실패도 빈 배열로 온다 — 기사가 하나도 없으면 '못 읽음'으로 본다.
+  if (!items || !items.length) return { available: false, events: [] };
   const events = [];
   for (const it of items) {
     const title = String(it.title || '');
@@ -1638,12 +1647,13 @@ async function fetchSidecarNewsEvents(todayKST) {
 }
 
 async function handleSidecar(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
 
   // 30초 TTL 모듈 캐시
   const now = Date.now();
-  if (_sidecarCache.payload && (now - _sidecarCache.ts) < 30_000) {
-    return reply(res, 200, { ..._sidecarCache.payload, cached: true });
+  if (_sidecarCache.payload && (now - _sidecarCache.ts) < SIDECAR_TTL) {
+    return reply(res, 200, { ..._sidecarCache.payload, cached: true }, _sidecarCache.cdnTtl);
   }
 
   // graceful: 절대 throw 로 500 내지 않는다.
@@ -1715,9 +1725,11 @@ async function handleSidecar(req, res) {
       note: SIDECAR_NOTE,
       ts: nowKST(),
     };
-    _sidecarCache = { ts: now, payload };
+    // 뉴스를 못 읽은 회차의 'normal' 은 추정값이라 모두에게 퍼뜨리지 않는다.
+    const cdnTtl = newsRes.available ? SIDECAR_TTL : 0;
+    _sidecarCache = { ts: now, payload, cdnTtl };
     logLine('info', 'sidecar.ok', { status, active, trig: effTrigger ? effTrigger.hhmm : null, kospiPct, kosdaqPct });
-    return reply(res, 200, payload);
+    return reply(res, 200, payload, cdnTtl);
   } catch (e) {
     // 실패해도 200 + unknown 으로 graceful 반환
     logLine('warn', 'sidecar.fail', { err: String(e) });
@@ -1856,6 +1868,7 @@ async function fetchMoversForMarket(market, direction) {
 }
 
 async function handleStockMovers(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const url = new URL(req.url, 'http://x');
   const market = (url.searchParams.get('market') || 'kr').toLowerCase();
@@ -1865,7 +1878,7 @@ async function handleStockMovers(req, res) {
   const cacheKey = `__movers_${market}`;
   const { entry, stale } = getStockCacheEntry(cacheKey, STOCK_TAB_TTL.movers);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, STOCK_TAB_TTL.movers);
   }
   const [gainers, losers] = await Promise.all([
     fetchMoversForMarket(market, 'up'),
@@ -1880,7 +1893,7 @@ async function handleStockMovers(req, res) {
     logLine('warn', 'movers.fail', { market });
     if (entry) return reply(res, 200, { ok: true, ...entry.payload, cached: true, stale: true });
   }
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, hasData ? STOCK_TAB_TTL.movers : 0);
 }
 
 // ============ 종목 마스터 ============
@@ -2780,6 +2793,7 @@ async function handleMarket(req, res, urlPath) {
 }
 
 async function handleStockNews(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   // 캐시 키가 `__news:{q}` — 검색과 같은 우회 경로다.
   if (rateLimited('stock-news', clientIp(req), 40)) return replyRateLimited(res);
@@ -2791,7 +2805,7 @@ async function handleStockNews(req, res) {
   const cacheKey = query ? `__news:${query.toLowerCase()}` : '__news';
   const { entry, stale } = getStockCacheEntry(cacheKey, STOCK_TAB_TTL.news);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, STOCK_TAB_TTL.news);
   }
   const news = await fetchStockNews(limit, query);
   const payload = { news, query, ts: nowKST() };
@@ -2802,7 +2816,7 @@ async function handleStockNews(req, res) {
     logLine('warn', 'news.fail', { query });
     if (entry) return reply(res, 200, { ok: true, ...entry.payload, cached: true, stale: true });
   }
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, news.length ? STOCK_TAB_TTL.news : 0);
 }
 
 
@@ -3174,6 +3188,7 @@ async function fetchGoinsiderPension(daysBack) {
 }
 
 async function handlePensionFlows(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const url = new URL(req.url, 'http://x');
   let daysBack = parseInt(url.searchParams.get('days') || '30', 10);
@@ -3196,7 +3211,7 @@ async function handlePensionFlows(req, res) {
   const cacheKey = `__pension:${daysBack}:${sourceParam}`;
   const { entry, stale } = getStockCacheEntry(cacheKey, STOCK_TAB_TTL_PENSION);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, entry.payload.rows.length ? STOCK_TAB_TTL_PENSION : 0);
   }
 
   let payload = null;
@@ -3278,7 +3293,7 @@ async function handlePensionFlows(req, res) {
 
   writeStockCacheKey(cacheKey, payload);
   logLine('info', 'pension.ok', { source: usedSource, count: payload.rows.length });
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, payload.rows.length ? STOCK_TAB_TTL_PENSION : 0);
 }
 
 // ============================================================================
@@ -3387,11 +3402,12 @@ async function fetchHyperliquidPerp() {
 }
 
 async function handleNightFutures(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const cacheKey = '__hl_night';
   const { entry, stale } = getStockCacheEntry(cacheKey, HYPERLIQUID_TTL);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, HYPERLIQUID_TTL);
   }
   // Hyperliquid 가격 + USDKRW 환율 병렬 호출. 환율은 KRW 메인 표시용.
   const [result, usdKrwRate] = await Promise.all([
@@ -3420,7 +3436,7 @@ async function handleNightFutures(req, res) {
     logLine('warn', 'hl.empty', { triedDexs: result.diagnostics?.triedDexs || [] });
     if (entry) return reply(res, 200, { ok: true, ...entry.payload, cached: true, stale: true });
   }
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, Object.keys(symbols).length ? HYPERLIQUID_TTL : 0);
 }
 
 // ============ 암호화폐 심리지표 — 공포·탐욕 지수 + 김치프리미엄 ============
@@ -3479,10 +3495,11 @@ async function fetchKimchiPremium() {
 }
 
 async function handleCryptoIndicators(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const cacheKey = '__crypto_ind';
   const { entry, stale } = getStockCacheEntry(cacheKey, CRYPTO_INDICATORS_TTL);
-  if (entry && !stale) return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+  if (entry && !stale) return reply(res, 200, { ok: true, ...entry.payload, cached: true }, CRYPTO_INDICATORS_TTL);
 
   const [fearGreed, kimchiPremium] = await Promise.all([fetchFearGreed(), fetchKimchiPremium()]);
   const payload = { fearGreed, kimchiPremium, ts: nowKST() };
@@ -3491,7 +3508,7 @@ async function handleCryptoIndicators(req, res) {
   } else if (entry) {
     return reply(res, 200, { ok: true, ...entry.payload, cached: true, stale: true });
   }
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, (fearGreed || kimchiPremium) ? CRYPTO_INDICATORS_TTL : 0);
 }
 
 // ============================================================================
@@ -3841,6 +3858,7 @@ async function fetchKrxPensionTrading(daysBack, market = 'ALL') {
 }
 
 async function handleKrxPensionTrading(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const url = new URL(req.url, 'http://x');
   let daysBack = parseInt(url.searchParams.get('days') || '30', 10);
@@ -3852,7 +3870,7 @@ async function handleKrxPensionTrading(req, res) {
   const cacheKey = `__krx-pension:${daysBack}:${validMarket}`;
   const { entry, stale } = getStockCacheEntry(cacheKey, KRX_PENSION_TTL);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, KRX_PENSION_TTL);
   }
   const result = await fetchKrxPensionTrading(daysBack, validMarket);
   if (!result.ok || !result.rows.length) {
@@ -3883,7 +3901,7 @@ async function handleKrxPensionTrading(req, res) {
   };
   writeStockCacheKey(cacheKey, payload);
   logLine('info', 'krx.ok', { market: validMarket, days: daysBack, rowsCount: result.rows.length });
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, KRX_PENSION_TTL);
 }
 
 // ============================================================================
@@ -3960,6 +3978,7 @@ async function fetchNpsPortfolio({ uddi, page = 1, perPage = 100 } = {}) {
 }
 
 async function handleNpsPortfolio(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   if (!dataGoKrConfigured()) {
     return reply(res, 200, {
@@ -3989,7 +4008,7 @@ async function handleNpsPortfolio(req, res) {
   const cacheKey = `__nps:${uddi}:${page}:${perPage}`;
   const { entry, stale } = getStockCacheEntry(cacheKey, NPS_PORTFOLIO_TTL);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true });
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, entry.payload.data.length ? NPS_PORTFOLIO_TTL : 0);
   }
   const result = await fetchNpsPortfolio({ uddi, page, perPage });
   if (!result.ok) {
@@ -4015,7 +4034,7 @@ async function handleNpsPortfolio(req, res) {
   };
   writeStockCacheKey(cacheKey, payload);
   logLine('info', 'nps.ok', { rows: result.data.length, totalCount: result.totalCount });
-  reply(res, 200, { ok: true, ...payload });
+  reply(res, 200, { ok: true, ...payload }, payload.data.length ? NPS_PORTFOLIO_TTL : 0);
 }
 
 // ============================================================================
@@ -4171,6 +4190,7 @@ const INVESTOR_CODE = { pension: '6000', foreign: '9000' };
 const INVESTOR_LABEL = { pension: '연기금', foreign: '외국인' };
 
 async function handleKrxInvestorFlows(req, res) {
+  res.setHeader('Cache-Control', 'no-store');   // 성공 응답만 reply 의 cdnTtlMs 가 덮어쓴다
   if (req.method !== 'GET') return reply(res, 405, { ok: false, error: 'GET only' });
   const url = new URL(req.url, 'http://x');
   const investor = (url.searchParams.get('investor') || 'pension').toLowerCase();
@@ -4191,7 +4211,7 @@ async function handleKrxInvestorFlows(req, res) {
   });
   const { entry, stale } = getStockCacheEntry(cacheKey, KRX_PENSION_BLD_TTL);
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...sliceOut(entry.payload), cached: true });
+    return reply(res, 200, { ok: true, ...sliceOut(entry.payload), cached: true }, KRX_PENSION_BLD_TTL);
   }
 
   const result = await fetchKrxPensionTopStocks(daysBack, validMarket, invstTpCd);
@@ -4227,7 +4247,7 @@ async function handleKrxInvestorFlows(req, res) {
   };
   writeStockCacheKey(cacheKey, payload);
   logLine('info', 'krx.flows.ok', { investor: invKey, market: validMarket, days: daysBack, buy: buy.length, sell: sell.length });
-  reply(res, 200, { ok: true, ...sliceOut(payload) });
+  reply(res, 200, { ok: true, ...sliceOut(payload) }, KRX_PENSION_BLD_TTL);
 }
 
 // 사용자가 새 환경변수 등록 후 활성 여부를 확인할 수 있도록 boolean 만 노출.
