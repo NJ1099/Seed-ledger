@@ -458,19 +458,15 @@ async function apiPost(url, body) {
   const u = new URL(url, window.location.origin);
   const p = u.pathname;
 
-  try {
-    let result;
-    if (p === '/api/accounts')      result = localAccountsOp(body);
-    else if (p === '/api/transactions') result = localTxOp(body);
-    else if (p === '/api/snapshot')     result = localSnapshotSave(body);
-    else if (p === '/api/events')       result = localEventsOp(body);
-    if (result !== undefined) {
-      // 사용자 데이터 변경 → 디바운스 백업 예약
-      try { notifyDataChanged && notifyDataChanged(); } catch {}
-      return result;
-    }
-  } catch (e) {
-    throw new Error(e.message || String(e));
+  let result;
+  if (p === '/api/accounts')      result = localAccountsOp(body);
+  else if (p === '/api/transactions') result = localTxOp(body);
+  else if (p === '/api/snapshot')     result = localSnapshotSave(body);
+  else if (p === '/api/events')       result = localEventsOp(body);
+  if (result !== undefined) {
+    // 사용자 데이터 변경 → 디바운스 백업 예약
+    try { notifyDataChanged && notifyDataChanged(); } catch {}
+    return result;
   }
 
   const r = await fetch(url, {
@@ -866,44 +862,31 @@ function parseAmountString(s) {
   return isFinite(n) ? n : NaN;
 }
 
-// XLSX/XLS 지원 — 필요 시 SheetJS CDN 레이지 로드.
-let _xlsxPromise = null;
-function loadXlsx() {
-  if (window.XLSX) return Promise.resolve(window.XLSX);
-  if (_xlsxPromise) return _xlsxPromise;
-  _xlsxPromise = new Promise((resolve, reject) => {
+// CDN 라이브러리를 필요할 때 한 번만 불러온다. 실패하면 다음에 다시 시도한다.
+const _cdnPromises = {};
+function loadCdnLib(globalName, src, integrity, failMsg) {
+  if (window[globalName]) return Promise.resolve(window[globalName]);
+  return _cdnPromises[globalName] ||= new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
-    s.integrity = 'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw';
+    s.src = src;
+    s.integrity = integrity;
     s.crossOrigin = 'anonymous';
-    s.onload = () => resolve(window.XLSX);
-    s.onerror = () => { _xlsxPromise = null; reject(new Error('XLSX 라이브러리 로드 실패 (인터넷 확인)')); };
+    s.onload = () => resolve(window[globalName]);
+    s.onerror = () => { delete _cdnPromises[globalName]; reject(new Error(failMsg)); };
     document.head.appendChild(s);
   });
-  return _xlsxPromise;
 }
 
-// PDF 지원 — pdf.js CDN 레이지 로드 (text-PDF 만 동작, 스캔 이미지는 미지원).
-let _pdfjsPromise = null;
-function loadPdfjs() {
-  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
-  if (_pdfjsPromise) return _pdfjsPromise;
-  _pdfjsPromise = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
-    s.integrity = 'sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e';
-    s.crossOrigin = 'anonymous';
-    s.onload = () => {
-      try {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-          'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
-        resolve(window.pdfjsLib);
-      } catch (e) { reject(e); }
-    };
-    s.onerror = () => { _pdfjsPromise = null; reject(new Error('PDF 라이브러리 로드 실패 (인터넷 확인)')); };
-    document.head.appendChild(s);
-  });
-  return _pdfjsPromise;
+// XLSX/XLS 지원 (SheetJS).
+const loadXlsx = () => loadCdnLib('XLSX', 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js',
+  'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw', 'XLSX 라이브러리 로드 실패 (인터넷 확인)');
+
+// PDF 지원 (pdf.js — text-PDF 만 동작, 스캔 이미지는 미지원).
+async function loadPdfjs() {
+  const lib = await loadCdnLib('pdfjsLib', 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js',
+    'sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e', 'PDF 라이브러리 로드 실패 (인터넷 확인)');
+  lib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+  return lib;
 }
 
 // PDF → 2D 배열. 텍스트 항목의 y 좌표로 행을, x 좌표 간격으로 셀을 재구성.
@@ -1121,12 +1104,6 @@ async function refreshQuotes() {
   // 시장 지수 + 비트코인 은 자산 유무와 상관없이 항상 조회.
   for (const idx of MARKET_INDICES) tickers.push({ type: 'index', ticker: idx.key });
   tickers.push({ type: 'crypto', ticker: 'BTC-USD' });
-  if (!tickers.length) {
-    state.quotes = {};
-    state.exchangeRate = null;
-    renderTickerStrip();
-    return;
-  }
   try {
     const r = await apiPost(API.quotes, { tickers });
     // 내가 요청한 뒤 더 최신 refreshQuotes 가 시작됐다면 stale 응답 무시.
@@ -1530,27 +1507,7 @@ function renderAssets() {
     // 암호화폐: 같은 티커끼리 그룹핑 (수량·평가·원가·손익 합산). 1개 거래소뿐이면 단독 라인으로.
     let linesHTML;
     if (type === 'crypto') {
-      const groupsMap = new Map();
-      for (const item of lines) {
-        const key = String(item.a.ticker || '?').toUpperCase();
-        if (!groupsMap.has(key)) groupsMap.set(key, []);
-        groupsMap.get(key).push(item);
-      }
-      const groups = [...groupsMap.entries()].map(([ticker, items]) => {
-        const t = { qty: 0, valueKRW: 0, cost: 0, hasCost: false, priceKRW: null, priceUSD: null };
-        for (const { a, ev } of items) {
-          t.qty += Number(a.quantity || 0);
-          t.valueKRW += ev.valueKRW || 0;
-          if (ev.cost != null) { t.cost += ev.cost; t.hasCost = true; }
-          if (ev.priceKRW) t.priceKRW = ev.priceKRW;
-          if (ev.priceUSD) t.priceUSD = ev.priceUSD;
-        }
-        if (t.hasCost) {
-          t.pl = t.valueKRW - t.cost;
-          t.plPct = t.cost > 0 ? (t.pl / t.cost) * 100 : null;
-        }
-        return { ticker, items, total: t };
-      }).sort((x, y) => y.total.valueKRW - x.total.valueKRW);
+      const groups = groupCryptoByTicker(lines);
 
       const parts = [];
       for (const g of groups) {
@@ -1611,6 +1568,31 @@ function renderAssets() {
       </div>`);
   }
   grid.innerHTML = blocks.join('') || emptyAssets();
+}
+
+// 암호화폐를 티커별로 묶어 수량·평가·원가·손익을 합산한다. 평가액 큰 순.
+function groupCryptoByTicker(rows) {
+  const byTicker = new Map();
+  for (const item of rows) {
+    const key = String(item.a.ticker || '?').toUpperCase();
+    if (!byTicker.has(key)) byTicker.set(key, []);
+    byTicker.get(key).push(item);
+  }
+  return [...byTicker.entries()].map(([ticker, items]) => {
+    const t = { qty: 0, valueKRW: 0, cost: 0, hasCost: false, priceKRW: null, priceUSD: null };
+    for (const { a, ev } of items) {
+      t.qty += Number(a.quantity || 0);
+      t.valueKRW += ev.valueKRW || 0;
+      if (ev.cost != null) { t.cost += ev.cost; t.hasCost = true; }
+      if (ev.priceKRW) t.priceKRW = ev.priceKRW;
+      if (ev.priceUSD) t.priceUSD = ev.priceUSD;
+    }
+    if (t.hasCost) {
+      t.pl = t.valueKRW - t.cost;
+      t.plPct = t.cost > 0 ? (t.pl / t.cost) * 100 : null;
+    }
+    return { ticker, items, total: t };
+  }).sort((x, y) => y.total.valueKRW - x.total.valueKRW);
 }
 
 function emptyAssets() {
@@ -1956,27 +1938,7 @@ function renderPortfolioTable() {
   });
 
   // 암호화폐: 티커별 그룹핑
-  const cryptoMap = new Map();
-  for (const item of cryptoRows) {
-    const key = String(item.a.ticker || '?').toUpperCase();
-    if (!cryptoMap.has(key)) cryptoMap.set(key, []);
-    cryptoMap.get(key).push(item);
-  }
-  const cryptoGroups = [...cryptoMap.entries()].map(([ticker, items]) => {
-    const t = { qty: 0, valueKRW: 0, cost: 0, hasCost: false, priceKRW: null, priceUSD: null };
-    for (const { a, ev } of items) {
-      t.qty += Number(a.quantity || 0);
-      t.valueKRW += ev.valueKRW || 0;
-      if (ev.cost != null) { t.cost += ev.cost; t.hasCost = true; }
-      if (ev.priceKRW) t.priceKRW = ev.priceKRW;
-      if (ev.priceUSD) t.priceUSD = ev.priceUSD;
-    }
-    if (t.hasCost) {
-      t.pl = t.valueKRW - t.cost;
-      t.plPct = t.cost > 0 ? (t.pl / t.cost) * 100 : null;
-    }
-    return { ticker, items, total: t };
-  }).sort((x, y) => y.total.valueKRW - x.total.valueKRW);
+  const cryptoGroups = groupCryptoByTicker(cryptoRows);
 
   for (const g of cryptoGroups) {
     if (g.items.length === 1) {
@@ -2140,17 +2102,7 @@ function renderMiniSpark() {
   const c = document.getElementById('mini-spark');
   if (!c) return;
   const ctx = c.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
-  const W = c.clientWidth || 280;
-  const H = 110;
-  c.style.width = W + 'px';
-  c.style.height = H + 'px';
-  if (c.width !== W * dpr || c.height !== H * dpr) {
-    c.width = W * dpr;
-    c.height = H * dpr;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.scale(dpr, dpr);
-  }
+  const { W, H } = setupCanvasDPR(c, ctx, c.clientWidth || 280, 110);
   ctx.clearRect(0, 0, W, H);
 
   const all = state.snapshots.slice().sort((a, b) => a.date < b.date ? -1 : 1);
@@ -2935,13 +2887,8 @@ function renderTrendChart() {
   // DPR 대응 + 폭 맞춤
   const w = parent.clientWidth - 40; // padding
   const h = 180;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.style.width = w + 'px';
-  canvas.style.height = h + 'px';
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
   const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
+  setupCanvasDPR(canvas, ctx, w, h);
   ctx.clearRect(0, 0, w, h);
 
   const mo = state.calMonth || todayKST().slice(0, 7);
@@ -3756,8 +3703,6 @@ function renderGraph() {
   });
 
   // 통계
-  const max = Math.max(...totals);
-  const min = Math.min(...totals);
   const avg = totals.reduce((s, v) => s + v, 0) / totals.length;
   const variance = totals.reduce((s, v) => s + (v - avg) ** 2, 0) / totals.length;
   const stdev = Math.sqrt(variance);
@@ -3773,8 +3718,8 @@ function renderGraph() {
   }
 
   $('#graph-stats').innerHTML = `
-    <div class="gs"><span class="lab">최고</span><span class="v">${fmtKRWShort(max)}</span></div>
-    <div class="gs"><span class="lab">최저</span><span class="v">${fmtKRWShort(min)}</span></div>
+    <div class="gs"><span class="lab">최고</span><span class="v">${fmtKRWShort(maxVal)}</span></div>
+    <div class="gs"><span class="lab">최저</span><span class="v">${fmtKRWShort(minVal)}</span></div>
     <div class="gs"><span class="lab">평균</span><span class="v">${fmtKRWShort(avg)}</span></div>
     <div class="gs"><span class="lab">${showCagr ? '연환산(CAGR)' : '변동성(σ)'}</span><span class="v">${showCagr ? cagrStr : fmtKRWShort(stdev)}</span></div>
   `;
@@ -3928,7 +3873,7 @@ function esc(s) {
 }
 
 // ---------- 공지 (admin 작성 / 누구나 읽기) ----------
-const noticeState = { notices: [], admin: false, adminEnabled: false, persistent: false, editingId: null };
+const noticeState = { notices: [], admin: false, editingId: null };
 
 function getAdminToken() { try { return localStorage.getItem('seedAdminToken') || ''; } catch { return ''; } }
 function setAdminToken(t) {
@@ -3945,8 +3890,6 @@ async function loadNotices() {
     if (!j.ok) throw new Error(j.error || 'load');
     noticeState.notices = Array.isArray(j.notices) ? j.notices : [];
     noticeState.admin = !!j.admin;
-    noticeState.adminEnabled = !!j.adminEnabled;
-    noticeState.persistent = !!j.persistent;
   } catch {
     noticeState.notices = [];
   }
@@ -4448,9 +4391,7 @@ function buildTransactionsFromCsv() {
     if (m.out >= 0 || m.in >= 0) {
       const outAmt = parseAmountString(r[m.out]) || 0;
       const inAmt  = parseAmountString(r[m.in])  || 0;
-      if (outAmt > 0 && inAmt === 0) { amt = outAmt; type = 'expense'; }
-      else if (inAmt > 0 && outAmt === 0) { amt = inAmt; type = 'income'; }
-      else if (outAmt > 0) { amt = outAmt; type = 'expense'; }
+      if (outAmt > 0) { amt = outAmt; type = 'expense'; }
       else if (inAmt > 0) { amt = inAmt; type = 'income'; }
       else continue;
     } else {
@@ -4493,9 +4434,7 @@ function buildTransactionsFromCsv() {
 
     // 카테고리 최종 결정: 대분류 매핑 > 타입별 기본값.
     if (!category) {
-      category = type === 'transfer'
-        ? 'transfer'
-        : (type === 'expense' ? preset.defaultCat : 'other');
+      category = type === 'expense' ? preset.defaultCat : 'other';
     }
     // 이체 카테고리 분기:
     //   - 증권사·거래소로 가는 이체 → 'cash' (투자용 현금 이동)
@@ -5480,7 +5419,6 @@ const SYNC_DEBOUNCE_MS = 6000;
 
 const syncState = {
   enabled: false,
-  bot: null,
   pairCode: null,
   pairExpiresAt: 0,
   pairTimer: null,
@@ -5665,7 +5603,8 @@ async function syncDisconnectNow() {
   return { revoked, error };
 }
 
-function schedulePushDebounced() {
+// localStorage 변경 후 호출 — 잠시 모아서 백업한다. apiPost 가 자동으로 부른다.
+function notifyDataChanged() {
   if (!syncReadCred()) return;
   if (syncState.pushDebounce) clearTimeout(syncState.pushDebounce);
   syncState.pushDebounce = setTimeout(() => {
@@ -5673,11 +5612,6 @@ function schedulePushDebounced() {
       console.warn('[sync] auto-push failed', e);
     });
   }, SYNC_DEBOUNCE_MS);
-}
-
-// localStorage 변경 후 호출. apiPost wrapping 으로 자동 트리거.
-function notifyDataChanged() {
-  schedulePushDebounced();
 }
 
 function updateSyncBtn() {
@@ -6008,7 +5942,6 @@ async function setupSync() {
   // 서버 동기화 활성 여부 조회
   const status = await syncFetchStatus();
   syncState.enabled = !!(status && status.enabled);
-  syncState.bot = status?.bot || null;
   updateSyncBtn();
 
   document.getElementById('sync-btn')?.addEventListener('click', openSyncModal);
@@ -6249,17 +6182,20 @@ async function loadAndRenderHistory() {
   }
 }
 
-function updateChartMeta() {
-  const p = chartState.points;
-  const metaEl = document.getElementById('chart-meta');
-  if (!p.length) { metaEl.textContent = '—'; return; }
+// 모달·인라인 차트 위의 '현재가 · 기간 등락' 문구.
+function chartMetaHTML(p, currency) {
   const first = p[0].c, last = p[p.length - 1].c;
   const change = last - first;
   const pct = first !== 0 ? (change / first) * 100 : 0;
-  const isUSD = chartState.currency === 'USD';
-  const fmtPrice = (v) => isUSD ? '$' + v.toFixed(2) : '₩' + Math.round(v).toLocaleString('ko-KR');
+  const fmtPrice = (v) => currency === 'USD' ? '$' + v.toFixed(2) : '₩' + Math.round(v).toLocaleString('ko-KR');
   const cls = change >= 0 ? 'delta-up' : 'delta-down';
-  metaEl.innerHTML = `현재 ${fmtPrice(last)} · 기간 시작 ${fmtPrice(first)} · <span class="${cls}">${change >= 0 ? '+' : ''}${fmtPrice(change)} (${change >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span> · ${p.length}개 포인트`;
+  return `현재 ${fmtPrice(last)} · 기간 시작 ${fmtPrice(first)} · <span class="${cls}">${change >= 0 ? '+' : ''}${fmtPrice(change)} (${change >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+}
+
+function updateChartMeta() {
+  const p = chartState.points;
+  document.getElementById('chart-meta').innerHTML = p.length
+    ? `${chartMetaHTML(p, chartState.currency)} · ${p.length}개 포인트` : '—';
 }
 
 // 공용 선형 가격 차트 렌더러 — 모달(hover/drag)과 종목검색 인라인 패널이 공유한다.
@@ -6526,20 +6462,11 @@ function renderStock() {
   // 방금 불러온 직후 재진입이면 화면에 이미 있는 내용을 그대로 두고 타이머만 다시 건다.
   const justLoaded = Date.now() - _stockLoadedAt < STOCK_RELOAD_MIN_GAP;
   if (!justLoaded) {
-    _stockLoadedAt = Date.now();
-    // API 병렬 호출
-    loadIndices();
-    loadSidecar();
-    loadCryptoIndicators();
-    loadNightFutures();
-    loadMovers();
-    loadNews();
+    refreshStock();
     loadNpsPortfolio();
     loadKrxInvestorFlows();
     loadKrxPensionTrading();
     loadPensionFlows();
-    const el = $('#stock-updated-at');
-    if (el) el.textContent = `${nowKSTDisplay()} 갱신`;
   }
   setupFlowsRange();
   setupKrxPensionRange();
@@ -7405,17 +7332,8 @@ async function loadInlineHistory() {
 }
 
 function updateInlineMeta() {
-  const p = inlineChart.points;
   const metaEl = document.getElementById('scp-meta');
-  if (!metaEl) return;
-  if (!p.length) { metaEl.textContent = '—'; return; }
-  const first = p[0].c, last = p[p.length - 1].c;
-  const change = last - first;
-  const pct = first !== 0 ? (change / first) * 100 : 0;
-  const isUSD = inlineChart.currency === 'USD';
-  const fmtPrice = (v) => isUSD ? '$' + v.toFixed(2) : '₩' + Math.round(v).toLocaleString('ko-KR');
-  const cls = change >= 0 ? 'delta-up' : 'delta-down';
-  metaEl.innerHTML = `현재 ${fmtPrice(last)} · 기간 시작 ${fmtPrice(first)} · <span class="${cls}">${change >= 0 ? '+' : ''}${fmtPrice(change)} (${change >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+  if (metaEl) metaEl.innerHTML = inlineChart.points.length ? chartMetaHTML(inlineChart.points, inlineChart.currency) : '—';
 }
 
 async function loadNews() {
@@ -7537,22 +7455,26 @@ function fillNpsPortfolio(payload) {
 
 // ============ 연기금·외국인 순매수/순매도 상위 종목 (KRX) ============
 
-function setupFlowsRange() {
-  const wrap = $('#flows-range');
+// 기간 버튼 묶음 연결 — 고른 일수를 state[key] 에 넣고 다시 부른다.
+function setupRange(wrapSel, key, outSel, load) {
+  const wrap = $(wrapSel);
   if (!wrap || wrap.dataset.wired === '1') return;
   wrap.dataset.wired = '1';
   wrap.addEventListener('click', (ev) => {
     const btn = ev.target.closest('.pr-btn');
     if (!btn) return;
     const days = parseInt(btn.getAttribute('data-days'), 10);
-    if (!days || days === state.flowsDays) return;
-    state.flowsDays = days;
+    if (!days || days === state[key]) return;
+    state[key] = days;
     $$('.pr-btn', wrap).forEach(b => b.classList.toggle('active', b === btn));
-    const out = $('#flows-wrap');
+    const out = $(outSel);
     if (out) out.innerHTML = '<div class="pension-empty muted small">불러오는 중…</div>';
-    loadKrxInvestorFlows();
+    load();
   });
 }
+const setupFlowsRange = () => setupRange('#flows-range', 'flowsDays', '#flows-wrap', loadKrxInvestorFlows);
+const setupKrxPensionRange = () => setupRange('#krx-pension-range', 'krxPensionDays', '#krx-pension-wrap', loadKrxPensionTrading);
+const setupPensionRange = () => setupRange('#pension-range', 'pensionDays', '#pension-wrap', loadPensionFlows);
 
 const FLOWS_REFRESH_MS = 10 * 60 * 1000; // 10분마다 자동 갱신 (서버 캐시 TTL 과 동일)
 
@@ -7664,23 +7586,6 @@ function fillKrxInvestorFlows(pensionRes, foreignRes) {
 }
 
 // ============ 연기금 일별 순매수 거래대금 (KRX 정보데이터시스템) ============
-
-function setupKrxPensionRange() {
-  const wrap = $('#krx-pension-range');
-  if (!wrap || wrap.dataset.wired === '1') return;
-  wrap.dataset.wired = '1';
-  wrap.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('.pr-btn');
-    if (!btn) return;
-    const days = parseInt(btn.getAttribute('data-days'), 10);
-    if (!days || days === state.krxPensionDays) return;
-    state.krxPensionDays = days;
-    $$('.pr-btn', wrap).forEach(b => b.classList.toggle('active', b === btn));
-    const out = $('#krx-pension-wrap');
-    if (out) out.innerHTML = '<div class="pension-empty muted small">불러오는 중…</div>';
-    loadKrxPensionTrading();
-  });
-}
 
 async function loadKrxPensionTrading() {
   const out = $('#krx-pension-wrap');
@@ -7812,23 +7717,6 @@ function renderKrxPensionChart(rows) {
 }
 
 // ============ 국민연금 매수/매도 (DART 대량보유 공시 기반) ============
-
-function setupPensionRange() {
-  const wrap = $('#pension-range');
-  if (!wrap || wrap.dataset.wired === '1') return;
-  wrap.dataset.wired = '1';
-  wrap.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('.pr-btn');
-    if (!btn) return;
-    const days = parseInt(btn.getAttribute('data-days'), 10);
-    if (!days || days === state.pensionDays) return;
-    state.pensionDays = days;
-    $$('.pr-btn', wrap).forEach(b => b.classList.toggle('active', b === btn));
-    const out = $('#pension-wrap');
-    if (out) out.innerHTML = '<div class="pension-empty muted small">불러오는 중…</div>';
-    loadPensionFlows();
-  });
-}
 
 async function loadPensionFlows() {
   const out = $('#pension-wrap');
