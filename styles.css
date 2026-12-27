@@ -33,8 +33,6 @@
   --yellow-soft:#FFF6D9;
   --green:      #0AC17B;
   --green-soft: #D6F8EA;
-  --purple:     #7E5BEF;
-  --orange:     #FF8A3D;
 
   /* Compat aliases for inline styles in app.js */
   --cinnabar:   var(--danger);
@@ -56,9 +54,6 @@
   --font-kr: "Pretendard", "Pretendard Variable", "Noto Sans KR",
              -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic",
              sans-serif;
-  --font-num: "Pretendard", "Pretendard Variable",
-              -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
 
   /* Layout */
   --sidebar-w: 220px;
@@ -713,9 +708,6 @@ main {
   background: var(--surface);
   color: var(--ink);
 }
-.ev-date { font-size: 10.5px; }
-.ev-tag { font-size: 9.5px; padding: 1px 5px; }
-.ev-title { font-size: 11.5px; }
 .ev-row {
   display: grid;
   grid-template-columns: 78px 30px minmax(0, 1fr) 18px;
@@ -2288,11 +2280,6 @@ main {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-}
-
-/* ============ FOOTER (sticky sync badge) ============ */
-.foot {
-  display: none; /* moved into sidebar */
 }
 
 /* ============ UTILITIES ============ */

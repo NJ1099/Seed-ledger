@@ -33,7 +33,7 @@ const codes = (q, list = UNIVERSE) => searchStocks(list, q, 10).map((s) => s.cod
 test('한글 종목명 완전일치가 비슷한 이름보다 앞선다', () => {
   assert.equal(codes('삼성전자')[0], '005930');
   assert.ok(codes('삼성전자').includes('005935'));
-  assert.ok(codes('삼성')[0] === '005930' || codes('삼성').includes('005930'));
+  assert.equal(codes('삼성')[0], '005930');
 });
 
 test('국내 6자리 코드와 미국 티커를 대소문자 없이 찾는다', () => {
@@ -116,10 +116,6 @@ test('전체 목록을 훑어도 느리지 않다', () => {
 });
 
 test('외부 결과는 강한 로컬 매치 뒤에 붙고 코드는 정규화된다', () => {
-  const remote = [
-    { code: 'AAPL.O', name: '애플', typeCode: 'NASDAQ', nationCode: 'USA' },
-    { code: '0162Z0', name: 'RISE 삼성전자채권', market: 'KOSPI', type: 'stock_kr' },
-  ];
   const merged = mergeSearchResults(UNIVERSE, [
     { code: 'AAPL.O', name: '애플', market: 'NASDAQ', type: 'stock_us' },
     { code: 'TSLA', name: '테슬라', market: 'NASDAQ', type: 'stock_us' },
@@ -128,7 +124,6 @@ test('외부 결과는 강한 로컬 매치 뒤에 붙고 코드는 정규화된
   assert.equal(normalizeTicker('AAPL.O'), 'AAPL');
   assert.equal(normalizeTicker('BRK B'), 'BRK.B');
   assert.ok(merged.some((s) => s.code === 'TSLA'));
-  assert.equal(remote[0].code, 'AAPL.O');
 });
 
 test('포함 일치만 있는 검색은 외부 API 순서를 먼저 보여 준다', () => {

@@ -71,11 +71,6 @@ function resolveUsTicker(name, rawCode) {
 }
 
 // ---------- 공용 유틸 ----------
-function shortHash(s) {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) h = (h * 33) ^ s.charCodeAt(i);
-  return (h >>> 0).toString(36).slice(0, 10);
-}
 function parseNumber(s) {
   if (s == null) return NaN;
   if (typeof s === 'number') return s;
@@ -147,10 +142,9 @@ function parseTossBalanceCert(text) {
     const re = /일반\s+(.+?)\s+\(\s*(A?\d{6}[A-Z0-9]{0,2})\s*\)\s+([\d,.]+)\s+[\d,.]+\s+([\d,.]+)\s+([\d,.]+)/g;
     let m;
     while ((m = re.exec(flatKr)) !== null) {
-      const [, name, rawCode, qty, price] = m;
+      const [, name, rawCode, qty] = m;
       const code = rawCode.replace(/^A/, '');
       const qtyN = parseNumber(qty);
-      const priceN = parseNumber(price);
       if (!code || !isFinite(qtyN) || qtyN <= 0) continue;
       holdings.push({
         assetType: 'stock_kr',
@@ -159,7 +153,6 @@ function parseTossBalanceCert(text) {
         quantity: qtyN,
         avgCost: 0, // 잔고증명서는 평균단가가 없음
         currency: 'KRW',
-        _priceHint: priceN, // 감사용 (저장 안 함)
       });
     }
   }
@@ -172,10 +165,9 @@ function parseTossBalanceCert(text) {
     const re = /일반\s+(.+?)\s+\(([A-Z0-9]+)\)\s+([\d,.]+)\s+[\d,.]+\s+([\d,]+)\s*\(\$\s*([\d,.]+)\)\s+([\d,]+)\s*\(\$\s*([\d,.]+)\)/g;
     let m;
     while ((m = re.exec(flat)) !== null) {
-      const [, name, rawCode, qty, , priceUsd] = m;
+      const [, name, rawCode, qty] = m;
       const cleanName = String(name).replace(/\s+/g, ' ').trim();
       const qtyN = parseNumber(qty);
-      const priceUsdN = parseNumber(priceUsd);
       if (!isFinite(qtyN) || qtyN <= 0) continue;
 
       const ticker = resolveUsTicker(cleanName, rawCode);
@@ -189,7 +181,6 @@ function parseTossBalanceCert(text) {
         quantity: qtyN,
         avgCost: 0,
         currency: 'USD',
-        _priceHint: priceUsdN,
       });
     }
   }
@@ -205,7 +196,7 @@ function parseTossBalanceCert(text) {
     manualUpdatedAt: baseDate,
     source: 'pdf_toss_balance',
     dedupeKey,
-    holdings: holdings.map(({ _priceHint, ...h }) => h),
+    holdings,
   };
   if (cashKRW > 0) acc.cashKRW = Math.round(cashKRW);
   accounts.push(acc);
@@ -253,7 +244,7 @@ function parseShinhanStockBalance(text) {
   const holdings = [];
   let m;
   while ((m = re.exec(flat)) !== null) {
-    const [, code, rawName, qtyStr, , avgStr, , evalStr] = m;
+    const [, code, rawName, qtyStr, , avgStr] = m;
     const qty = parseNumber(qtyStr);
     const avg = parseNumber(avgStr);
     if (!isFinite(qty) || qty <= 0) continue;
@@ -278,7 +269,6 @@ function parseShinhanStockBalance(text) {
       quantity: qty,
       avgCost: isFinite(avg) ? Math.round(avg * 10000) / 10000 : 0,
       currency: 'KRW',
-      _priceHint: parseNumber(evalStr),
     });
   }
 
@@ -296,7 +286,7 @@ function parseShinhanStockBalance(text) {
     manualUpdatedAt: todayKST(),
     source: 'pdf_shinhan_stock',
     dedupeKey,
-    holdings: holdings.map(({ _priceHint, ...h }) => h),
+    holdings,
   };
 
   if (holdings.length === 0) {
@@ -311,17 +301,6 @@ function parseShinhanStockBalance(text) {
 }
 
 // ---------- 섹션 잘라내기 ----------
-// 일반: 헤더 이후, 다음 섹션 헤더 이전.
-function sliceSection(text, start, nextStarts) {
-  const i = text.indexOf(start);
-  if (i < 0) return '';
-  let end = text.length;
-  for (const n of nextStarts) {
-    const j = text.indexOf(n, i + start.length);
-    if (j > 0 && j < end) end = j;
-  }
-  return text.slice(i + start.length, end);
-}
 // 테이블 섹션: 헤더가 여러 번 나타날 때 "잔고 구분" 이 바로 뒤따르는 실제 테이블 위치만.
 function sliceTableSection(text, start, nextStarts) {
   let i = 0;

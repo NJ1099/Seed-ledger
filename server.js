@@ -23,14 +23,8 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');   // DART corpCode.xml / document.xml 이 ZIP 으로 온다
 
-// brokerSync 는 Node 내장 https 만 쓰므로 네이티브 의존이 없다(항상 로드 성공 기대).
 // 증권사 Open API(토스·한국투자) 를 무상태로 프록시해 잔고를 조회한다. 키·잔고는 저장하지 않는다.
-let syncBroker = null;
-try {
-  ({ syncBroker } = require('./brokerSync'));
-} catch (e) {
-  console.warn('[brokerSync] 비활성화:', e.message);
-}
+const { syncBroker } = require('./brokerSync');
 
 const {
   indexStock,
@@ -112,45 +106,6 @@ if (IS_SERVERLESS) {
 }
 if (!fs.existsSync(EVENTS_FILE)) fs.writeFileSync(EVENTS_FILE, JSON.stringify({ version: 2, updatedAt: '', events: [] }, null, 2));
 if (!fs.existsSync(QUOTE_CACHE_FILE)) fs.writeFileSync(QUOTE_CACHE_FILE, JSON.stringify({ updatedAt: '', quotes: {} }, null, 2));
-if (!fs.existsSync(POPULAR_TICKERS_FILE)) {
-  // 최초 기동 시 기본 인기 티커 목록 — 공유 캐시를 예열해둬서 첫 방문자가 빠르게 표시받도록.
-  const defaults = {
-    comment: '자동 폴러가 이 목록의 시세를 주기적으로 캐시한다. 관리자가 항목을 자유롭게 수정 가능.',
-    tickers: [
-      // 한국 지수
-      { type: 'index', ticker: 'KOSPI' },
-      { type: 'index', ticker: 'KOSDAQ' },
-      // 해외 지수
-      { type: 'index', ticker: 'SP500' },
-      { type: 'index', ticker: 'NASDAQ' },
-      { type: 'index', ticker: 'NIKKEI' },
-      // 원자재
-      { type: 'index', ticker: 'GOLD' },
-      { type: 'index', ticker: 'WTI' },
-      // 환율
-      { type: 'index', ticker: 'USDKRW' },
-      // 미국 대형주
-      { type: 'stock_us', ticker: 'AAPL' },
-      { type: 'stock_us', ticker: 'MSFT' },
-      { type: 'stock_us', ticker: 'NVDA' },
-      { type: 'stock_us', ticker: 'TSLA' },
-      // 한국 대표주
-      { type: 'stock_kr', ticker: '005930' }, // 삼성전자
-      // 주요 코인 (KRW / USD 양쪽)
-      { type: 'crypto', ticker: 'KRW-BTC' },
-      { type: 'crypto', ticker: 'BTC-USD' },
-      { type: 'crypto', ticker: 'KRW-ETH' },
-      { type: 'crypto', ticker: 'ETH-USD' },
-      { type: 'crypto', ticker: 'KRW-SOL' },
-      { type: 'crypto', ticker: 'SOL-USD' },
-      { type: 'crypto', ticker: 'KRW-DOGE' },
-      { type: 'crypto', ticker: 'DOGE-USD' },
-      { type: 'crypto', ticker: 'KRW-USDT' },
-      { type: 'crypto', ticker: 'KRW-USDC' },
-    ],
-  };
-  fs.writeFileSync(POPULAR_TICKERS_FILE, JSON.stringify(defaults, null, 2));
-}
 
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 function logLine(level, event, detail) {
@@ -276,23 +231,7 @@ function pruneQuoteCache(cache) {
 }
 
 async function readBody(req, maxBytes = 2 * 1024 * 1024) {
-  return await new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let aborted = false;
-    req.on('data', (c) => {
-      if (aborted) return;
-      chunks.push(c);
-      size += c.length;
-      if (size > maxBytes) {
-        aborted = true;
-        try { req.destroy(); } catch {}
-        reject(new Error('body too large'));
-      }
-    });
-    req.on('end', () => { if (!aborted) resolve(Buffer.concat(chunks).toString('utf8')); });
-    req.on('error', (e) => { if (!aborted) reject(e); });
-  });
+  return (await readBodyBytes(req, maxBytes)).toString('utf8');
 }
 
 async function readBodyBytes(req, maxBytes = 20 * 1024 * 1024) {
@@ -1349,7 +1288,6 @@ function replyRateLimited(res, retryAfterSec = 60) {
 // 접근토큰만 brokerSync 내부 메모리에 TTL 캐시한다(재시작 시 휘발).
 async function handleBrokerSync(req, res) {
   if (req.method !== 'POST') return reply(res, 405, { ok: false, error: 'POST only' });
-  if (!syncBroker) return reply(res, 503, { ok: false, error: '증권사 연동 모듈이 이 서버에서 비활성 상태입니다.' });
 
   // 분당 20회 — 정상 사용(계좌 몇 개 동기화)엔 충분.
   if (rateLimited('broker-sync', clientIp(req), 20)) return replyRateLimited(res);
@@ -1595,13 +1533,11 @@ const SIDECAR_NOTE = '네이버 속보 기반 코스피·코스닥 사이드카 
 // ISO(UTC) 문자열 → KST { date:'YYYY-MM-DD', hhmm:'HH:MM', timeMin }
 function isoToKstParts(iso) {
   if (!iso) return null;
-  let d;
-  try { d = new Date(iso); } catch { return null; }
+  const d = new Date(iso);
   if (isNaN(d.getTime())) return null;
   const s = d.toLocaleString('sv', { timeZone: 'Asia/Seoul' }); // 'YYYY-MM-DD HH:MM:SS'
   const hh = parseInt(s.slice(11, 13), 10);
   const mm = parseInt(s.slice(14, 16), 10);
-  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
   return { date: s.slice(0, 10), hhmm: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`, timeMin: hh * 60 + mm };
 }
 
@@ -2897,13 +2833,6 @@ function parseDartDate(s) {
   if (!s || s.length !== 8) return '';
   return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 }
-function parseDartSignedNumber(s) {
-  if (s == null) return null;
-  const t = String(s).replace(/,/g, '').trim();
-  if (!t || t === '-') return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
-}
 
 const DART_LIST_MAX_PAGES = 30;   // 3,000건. 대량보유보고는 하루 평균 ~30건이라 90일치 정도
 
@@ -2978,6 +2907,30 @@ function inferPensionEventType(reportNm, qtyDelta, rateDelta) {
   return 'unknown';
 }
 
+// 종목별 최신 보유 정보 → 도넛 차트용 holdings 배열.
+// 같은 corpName 의 여러 보고가 있으면 가장 최근 rceptDt 의 값을 채택.
+// holdingQty / holdingRate 가 둘 다 없는 종목은 제외.
+function latestHoldings(rows) {
+  const byCorp = new Map();
+  for (const r of rows) {
+    if (!r.corpName) continue;
+    const key = r.corpName;
+    const prev = byCorp.get(key);
+    const isNewer = !prev || (r.rceptDt || '').localeCompare(prev.rceptDt || '') > 0;
+    if (isNewer && (r.holdingQty != null || r.holdingRate != null)) {
+      byCorp.set(key, {
+        corpName: r.corpName,
+        stockCode: r.stockCode,
+        holdingQty: r.holdingQty,
+        holdingRate: r.holdingRate,
+        rceptDt: r.rceptDt,
+      });
+    }
+  }
+  return Array.from(byCorp.values())
+    .sort((a, b) => (b.holdingRate || 0) - (a.holdingRate || 0));
+}
+
 async function fetchPensionFlows(daysBack) {
   if (!dartConfigured()) {
     return { ok: false, reason: 'DART_API_KEY 미설정' };
@@ -3003,10 +2956,10 @@ async function fetchPensionFlows(daysBack) {
       || majorList.find(m => String(m.repror || '').includes(PENSION_FLR_NAME)
           && m.rcept_dt === r.rcept_dt)
       || null;
-    const qty = match ? parseDartSignedNumber(match.stkqy) : null;
-    const qtyDelta = match ? parseDartSignedNumber(match.stkqy_irds) : null;
-    const rate = match ? parseDartSignedNumber(match.stkrt) : null;
-    const rateDelta = match ? parseDartSignedNumber(match.stkrt_irds) : null;
+    const qty = match ? parseKrNumber(match.stkqy) : null;
+    const qtyDelta = match ? parseKrNumber(match.stkqy_irds) : null;
+    const rate = match ? parseKrNumber(match.stkrt) : null;
+    const rateDelta = match ? parseKrNumber(match.stkrt_irds) : null;
     const type = inferPensionEventType(r.report_nm, qtyDelta, rateDelta);
     rows.push({
       rceptNo: r.rcept_no,
@@ -3026,27 +2979,7 @@ async function fetchPensionFlows(daysBack) {
   // 최신 보고 우선.
   rows.sort((a, b) => (b.rceptDt || '').localeCompare(a.rceptDt || ''));
 
-  // 종목별 최신 보유 정보 → 도넛 차트용 holdings 배열.
-  // 같은 corpName 의 여러 보고가 있으면 가장 최근 rceptDt 의 값을 채택.
-  // holdingQty / holdingRate 가 둘 다 없는 종목은 제외.
-  const byCorp = new Map();
-  for (const r of rows) {
-    if (!r.corpName) continue;
-    const key = r.corpName;
-    const prev = byCorp.get(key);
-    const isNewer = !prev || (r.rceptDt || '').localeCompare(prev.rceptDt || '') > 0;
-    if (isNewer && (r.holdingQty != null || r.holdingRate != null)) {
-      byCorp.set(key, {
-        corpName: r.corpName,
-        stockCode: r.stockCode,
-        holdingQty: r.holdingQty,
-        holdingRate: r.holdingRate,
-        rceptDt: r.rceptDt,
-      });
-    }
-  }
-  const holdings = Array.from(byCorp.values())
-    .sort((a, b) => (b.holdingRate || 0) - (a.holdingRate || 0));
+  const holdings = latestHoldings(rows);
 
   return { ok: true, rows, holdings, totalReports: list.length, daysBack, dartMeta };
 }
@@ -3184,22 +3117,7 @@ async function fetchGoinsiderPension(daysBack) {
   const cutoff = new Date(Date.now() - daysBack * 86400_000).toISOString().slice(0, 10);
   const filtered = rows.filter(r => (r.rceptDt || '') >= cutoff);
   filtered.sort((a, b) => (b.rceptDt || '').localeCompare(a.rceptDt || ''));
-  // holdings: 종목별 최신 지분율로 도넛 채우기.
-  const byCorp = new Map();
-  for (const r of filtered) {
-    if (!r.corpName || r.holdingRate == null) continue;
-    const prev = byCorp.get(r.corpName);
-    if (!prev || (r.rceptDt || '').localeCompare(prev.rceptDt || '') > 0) {
-      byCorp.set(r.corpName, {
-        corpName: r.corpName,
-        stockCode: r.stockCode,
-        holdingQty: null,
-        holdingRate: r.holdingRate,
-        rceptDt: r.rceptDt,
-      });
-    }
-  }
-  const holdings = Array.from(byCorp.values()).sort((a, b) => (b.holdingRate || 0) - (a.holdingRate || 0));
+  const holdings = latestHoldings(filtered);
   debug.matchedRows = rows.length;
   debug.filteredRows = filtered.length;
   return { ok: true, rows: filtered, holdings, totalReports: filtered.length, debug };
@@ -3548,7 +3466,6 @@ const KRX_LOADER_URL = 'https://data.krx.co.kr/contents/MDC/MDI/outerLoader/inde
 const KRX_LOGIN_PAGE  = 'https://data.krx.co.kr/contents/MDC/COMS/client/MDCCOMS001.cmd';
 const KRX_LOGIN_JSP   = 'https://data.krx.co.kr/contents/MDC/COMS/client/view/login.jsp?site=mdc';
 const KRX_LOGIN_URL   = 'https://data.krx.co.kr/contents/MDC/COMS/client/MDCCOMS001D1.cmd';
-const KRX_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const KRX_PENSION_TTL    = 60 * 60 * 1000;  // 1h
 const KRX_PENSION_BLD_TTL = 10 * 60 * 1000; // 종목 조회 10분
 const KRX_SESSION_TTL    = 50 * 60 * 1000;  // 세션 50분 (만료 전 갱신)
@@ -3589,7 +3506,7 @@ function krxRawRequest(method, urlStr, { headers = {}, formObj = null, timeoutMs
       const u = new URL(urlStr);
       let payload = null;
       const reqHeaders = {
-        'User-Agent': KRX_UA,
+        'User-Agent': BROWSER_UA,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
         ...headers,
@@ -3763,12 +3680,6 @@ async function getKrxSession({ force = false } = {}) {
   return p;
 }
 
-function ymdNoDash(d) {
-  // KST 기준 YYYYMMDD.
-  const k = d.toLocaleString('sv', { timeZone: 'Asia/Seoul' }).slice(0, 10);
-  return k.replace(/-/g, '');
-}
-
 function parseKrxNumber(s) {
   if (s == null) return null;
   const t = String(s).replace(/,/g, '').trim();
@@ -3780,13 +3691,11 @@ function parseKrxNumber(s) {
 // pykrx core.py 의 투자자별_거래실적_전체시장_일별추이_상세.fetch 가 보내는 파라미터.
 // 우리가 임의로 추가한 share/money/csvxls_isNo 가 KRX 400 의 원인이라 제거.
 async function fetchKrxPensionTradingSingle(daysBack, market) {
-  const endDt = new Date();
-  const strtDt = new Date(Date.now() - daysBack * 86400_000);
   const form = {
     bld: 'dbms/MDC/STAT/standard/MDCSTAT02203',
     locale: 'ko_KR',
-    strtDd: ymdNoDash(strtDt),
-    endDd: ymdNoDash(endDt),
+    strtDd: ymdFromKST(daysBack),
+    endDd: ymdFromKST(0),
     mktId: market,
     etf: 'EF',
     etn: 'EN',
@@ -3801,7 +3710,7 @@ async function fetchKrxPensionTradingSingle(daysBack, market) {
   const r = await httpsPostForm(KRX_API, form, {
     headers: {
       'Referer': KRX_LOADER_URL,
-      'User-Agent': KRX_UA,
+      'User-Agent': BROWSER_UA,
       'X-Requested-With': 'XMLHttpRequest',
       'Origin': 'https://data.krx.co.kr',
       'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -3818,7 +3727,7 @@ async function fetchKrxPensionTradingSingle(daysBack, market) {
       const r2 = await httpsPostForm(KRX_API, form, {
         headers: {
           'Referer': KRX_LOADER_URL,
-          'User-Agent': KRX_UA,
+          'User-Agent': BROWSER_UA,
           'X-Requested-With': 'XMLHttpRequest',
           'Origin': 'https://data.krx.co.kr',
           'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -4073,14 +3982,12 @@ async function handleNpsPortfolio(req, res) {
 
 // invstTpCd: '6000'=연기금 · '9000'=외국인 (pykrx 투자자코드)
 async function fetchKrxPensionTopStocks(daysBack, market, invstTpCd = '6000') {
-  const endDt = new Date();
-  const strtDt = new Date(Date.now() - daysBack * 86400_000);
   // pykrx 투자자별_순매수상위종목.fetch 파라미터 — askBid/trdVolVal 불필요
   const form = {
     bld:       'dbms/MDC/STAT/standard/MDCSTAT02401',
     locale:    'ko_KR',
-    strtDd:    ymdNoDash(strtDt),
-    endDd:     ymdNoDash(endDt),
+    strtDd:    ymdFromKST(daysBack),
+    endDd:     ymdFromKST(0),
     mktId:     market,
     invstTpCd,  // 6000=연기금 / 9000=외국인
   };
@@ -4088,7 +3995,7 @@ async function fetchKrxPensionTopStocks(daysBack, market, invstTpCd = '6000') {
   const r = await httpsPostForm(KRX_API, form, {
     headers: {
       'Referer': KRX_LOADER_URL,
-      'User-Agent': KRX_UA,
+      'User-Agent': BROWSER_UA,
       'X-Requested-With': 'XMLHttpRequest',
       'Origin': 'https://data.krx.co.kr',
       'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -4106,7 +4013,7 @@ async function fetchKrxPensionTopStocks(daysBack, market, invstTpCd = '6000') {
       const r2 = await httpsPostForm(KRX_API, form, {
         headers: {
           'Referer': KRX_LOADER_URL,
-          'User-Agent': KRX_UA,
+          'User-Agent': BROWSER_UA,
           'X-Requested-With': 'XMLHttpRequest',
           'Origin': 'https://data.krx.co.kr',
           'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -4842,14 +4749,14 @@ async function pairReserve(pair) {
   return null;
 }
 
-function tgPostJson(method, body) {
+function tgPostJson(method, body, token = TELEGRAM_BOT_TOKEN) {
   return new Promise((resolve, reject) => {
-    if (!SYNC_ENABLED) return reject(new Error('TELEGRAM_BOT_TOKEN not set'));
+    if (!token) return reject(new Error('telegram bot token not set'));
     const json = Buffer.from(JSON.stringify(body || {}));
     const opts = {
       method: 'POST',
       hostname: 'api.telegram.org',
-      path: `/bot${TELEGRAM_BOT_TOKEN}/${method}`,
+      path: `/bot${token}/${method}`,
       headers: { 'Content-Type': 'application/json', 'Content-Length': json.length },
       timeout: 30_000,
     };
@@ -5246,34 +5153,8 @@ function tgEscapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
-// 뉴스 전용 봇 토큰으로 sendMessage 호출 (동기화용 tgPostJson 과 토큰 분리).
-function tgSendNews(method, body) {
-  return new Promise((resolve, reject) => {
-    if (!NEWS_BOT_TOKEN) return reject(new Error('TELEGRAM_NEWS_BOT_TOKEN not set'));
-    const json = Buffer.from(JSON.stringify(body || {}));
-    const opts = {
-      method: 'POST',
-      hostname: 'api.telegram.org',
-      path: `/bot${NEWS_BOT_TOKEN}/${method}`,
-      headers: { 'Content-Type': 'application/json', 'Content-Length': json.length },
-      timeout: 30_000,
-    };
-    const r = https.request(opts, (resp) => {
-      let buf = '';
-      resp.on('data', (c) => { buf += c.toString('utf8'); });
-      resp.on('end', () => {
-        try {
-          const j = JSON.parse(buf);
-          if (j.ok) resolve(j.result);
-          else reject(new Error(`telegram ${method}: ${j.description || resp.statusCode}`));
-        } catch (e) { reject(e); }
-      });
-    });
-    r.on('error', reject);
-    r.on('timeout', () => { try { r.destroy(new Error('telegram timeout')); } catch {} });
-    r.write(json); r.end();
-  });
-}
+// 뉴스는 동기화 봇과 다른 전용 봇 토큰으로 보낸다.
+const tgSendNews = (method, body) => tgPostJson(method, body, NEWS_BOT_TOKEN);
 
 // KST 기준 날짜/시/분 분해.
 function kstClockParts(d = new Date()) {
@@ -5414,18 +5295,9 @@ function newsPushTick() {
   const parts = kstClockParts();
   const slot = currentNewsSlot(parts);
   if (!slot) return;
-  const key = slotKey(parts.date, slot);
-  // slot 선점 (GitHub Actions HTTP 트리거와 중복 발송 방지). 실패 시 해제 → 다음 트리거 재시도.
-  claimNewsSlot(key)
-    .then(async (got) => {
-      if (!got) return;
-      const ok = await sendDailyNews('scheduled');
-      if (!ok) await releaseNewsSlot(key);
-    })
-    .catch(async (e) => {
-      await releaseNewsSlot(key);
-      logLine('error', 'newspush.tick.fail', { err: String(e) });
-    });
+  // slot 선점·실패 시 해제는 외부 트리거와 같은 함수가 한다(중복 발송 방지).
+  runScheduledNews({ slot, date: parts.date }, 'scheduled')
+    .catch((e) => logLine('error', 'newspush.tick.fail', { err: String(e) }));
 }
 
 /** 정해진 slot 으로 1회 발송. 이미 나간 slot 이면 건너뛴다(외부 트리거·Cron 공용). */
@@ -6106,13 +5978,11 @@ async function handleSyncDisconnect(req, res) {
     return reply(res, 502, { ok: false, error: 'revoke-failed', hint: '잠시 후 다시 시도해주세요.' });
   }
 
-  try {
-    await tgPostJson('unpinAllChatMessages', { chat_id: chatId }).catch(() => {});
-    await tgPostJson('sendMessage', {
-      chat_id: chatId,
-      text: '🔌 Seed Ledger 연동을 이 기기에서 해제했습니다. 다른 기기에서 다시 페어링하시면 그때까지의 백업이 그대로 복원됩니다.',
-    }).catch(() => {});
-  } catch {}
+  await tgPostJson('unpinAllChatMessages', { chat_id: chatId }).catch(() => {});
+  await tgPostJson('sendMessage', {
+    chat_id: chatId,
+    text: '🔌 Seed Ledger 연동을 이 기기에서 해제했습니다. 다른 기기에서 다시 페어링하시면 그때까지의 백업이 그대로 복원됩니다.',
+  }).catch(() => {});
   return reply(res, 200, { ok: true });
 }
 
