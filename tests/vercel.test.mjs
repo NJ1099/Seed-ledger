@@ -163,3 +163,10 @@ test('PDF 파서는 서버 로드 때가 아니라 PDF 가져오기에서 처음
   assert.ok(String(j.textPreview).includes(text), JSON.stringify(j));
   assert.equal(loaded(), true);
 });
+
+test('PDF 파서가 실행 중에 찾는 worker 파일을 Vercel 번들에 넣는다', () => {
+  // pdf-parse 가 경로를 계산해 불러와 번들 추적이 놓친다 — 빠지면 배포본에서만 PDF 가져오기가 죽는다
+  const worker = 'node_modules/pdf-parse/dist/pdf-parse/cjs/pdf.worker.mjs';
+  assert.ok(statSync(path.join(ROOT, worker)).isFile(), 'pdf-parse 안의 위치가 바뀌었다');
+  assert.ok(vercel.functions['api/index.js'].includeFiles.includes(worker));
+});
