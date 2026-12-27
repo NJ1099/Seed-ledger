@@ -123,6 +123,7 @@ const LS_KEYS = {
   snapshots: 'seed:snapshots',       // { [date]: snapshot }
   eventsPersonal: 'seed:events:personal',
   ledger: 'seed:ledger',             // 가계부 설정 (월급·모으기·고정비) — ledger.js
+  customCats: 'seed:customCats',     // 사용자 카테고리 — 여기 없으면 백업·복원에서 빠진다
 };
 
 function lsReadJSON(key, fallback) {
@@ -619,8 +620,8 @@ const HEADER_HINTS = {
   date:     ['날짜','거래일','거래일자','이용일','이용일자','승인일','승인일자','매출일자','date','사용일','결제일','결제일시','거래일시','사용일시'],
   desc:     ['내용','적요','거래내용','사용처','가맹점','가맹점명','적요내용','이용내역','이용하신곳','상호','description','memo','거래처','이용처','메모','설명'],
   amount:   ['금액','이용금액','사용금액','거래금액','승인금액','합계','amount','결제금액','지출금액'],
-  out:      ['출금','출금액','사용','지출','출금금액','withdrawal','debit','지출액','사용액'],
-  in:       ['입금','입금액','수입','수령','withdraw','입금금액','credit','deposit','수입액'],
+  out:      ['출금','출금액','지출','출금금액','withdrawal','debit','지출액','사용액'],
+  in:       ['입금','입금액','수입','수령','입금금액','credit','deposit','수입액'],
   txType:   ['타입','구분','거래구분','종류','수입/지출','수입지출','type'],
   category: ['대분류','카테고리','분류','소분류','category'],
   method:   ['결제수단','수단','사용수단','계좌','payment method'],
@@ -777,6 +778,8 @@ function normHeader(s) {
 
 function scoreHeader(h, kind) {
   const n = normHeader(h);
+  // '수입/지출' 은 금액이 아니라 유형 열이다. 부분 일치로 출금·입금에 잡히면 안 된다.
+  if ((kind === 'out' || kind === 'in') && n.includes('수입') && n.includes('지출')) return 0;
   let best = 0;
   for (const k of HEADER_HINTS[kind]) {
     if (n === k.toLowerCase()) best = Math.max(best, 3);
@@ -786,7 +789,7 @@ function scoreHeader(h, kind) {
 }
 
 function autoMapColumns(headers) {
-  const m = { date: -1, desc: -1, amount: -1, out: -1, in: -1 };
+  const m = { date: -1, desc: -1, amount: -1, out: -1, in: -1, txType: -1, category: -1 };
   for (const kind of Object.keys(m)) {
     let bestIdx = -1, bestScore = 0;
     for (let i = 0; i < headers.length; i++) {
@@ -2300,6 +2303,20 @@ function populateInstitutionOptions(type, current) {
   if (current) sel.value = current;
 }
 
+/**
+ * 수정 폼에서 사용자가 비운 칸을 null(=삭제 신호, localAccountsOp 참고)로 돌려준다.
+ * 칸에 값이 남아 있는데 저장 대상이 아닌 필드(예: 수시입출 계좌의 금리)는 건드리지 않는다.
+ */
+function clearedAccountFields(existing, account, formValue) {
+  const cleared = {};
+  for (const k of ['cashKRW', 'principalKRW', 'avgCost', 'interestRate', 'maturityDate',
+    'startDate', 'monthlyDeposit', 'taxRate', 'institution']) {
+    if (existing?.[k] == null || account[k] !== undefined) continue;
+    if (String(formValue(k) ?? '').trim() === '') cleared[k] = null;
+  }
+  return cleared;
+}
+
 function setupAccForm() {
   const form = $('#acc-form');
   const typeSel = form.elements.type;
@@ -2562,7 +2579,7 @@ function setupAccForm() {
       if (!holdings.length) return alert('최소 1개 이상의 종목을 입력하세요.');
       account.holdings = holdings;
       const cash = numOrNull(fd.get('cashKRW'));
-      if (cash != null && cash > 0) account.cashKRW = cash;
+      if (cash != null && cash >= 0) account.cashKRW = cash;
     }
 
     try {
@@ -2573,6 +2590,7 @@ function setupAccForm() {
         account.id = state.editingAccountId;
         if (existing?.source) account.source = existing.source;
         if (existing?.dedupeKey) account.dedupeKey = existing.dedupeKey;
+        Object.assign(account, clearedAccountFields(existing, account, (k) => fd.get(k)));
         r = await apiPost(API.accounts, { op: 'update', account });
       } else {
         r = await apiPost(API.accounts, { op: 'create', account });
@@ -2653,8 +2671,35 @@ function setupAccForm() {
   });
 }
 
-// 자산 변동 시 오늘 스냅샷 자동 갱신 (같은 날짜는 덮어씀)
+const UNPRICED_KEY = 'seed:unpricedSince';          // { [종목]: 시세를 못 받기 시작한 시각 } — 백업 대상 아님
+const UNPRICED_GIVEUP_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 시세나 환율이 없어 0원으로 계산된 보유 종목이 있는가. 있으면 합계가 실제보다 작다.
+ * 상장폐지·오타처럼 영영 시세가 없는 종목이 그래프를 멈추지 않도록, 하루가 지나면 더 기다리지 않는다.
+ */
+function hasUnpricedHolding(now = Date.now()) {
+  const prev = lsReadJSON(UNPRICED_KEY, {});
+  const next = {};
+  const check = (assetType, h, institution) => {
+    if (!['stock_kr', 'stock_us', 'crypto'].includes(assetType) || !(Number(h.quantity) > 0)) return;
+    const ev = evalHoldingSpec({ assetType, ticker: h.ticker, quantity: h.quantity, currency: h.currency, institution });
+    if (ev.priceKRW == null) next[`${assetType}:${h.ticker}`] = prev[`${assetType}:${h.ticker}`] || now;
+  };
+  for (const a of state.accounts) {
+    if (a.type === 'brokerage') (a.holdings || []).forEach((h) => check(h.assetType, h, a.institution));
+    else check(a.type, a, a.institution);
+  }
+  if (JSON.stringify(prev) !== JSON.stringify(next)) {
+    try { lsWriteJSON(UNPRICED_KEY, next); } catch { /* 기록을 못 해도 이번 판정은 유효하다 */ }
+  }
+  return Object.values(next).some((since) => now - since < UNPRICED_GIVEUP_MS);
+}
+
+// 자산 변동 시 오늘 스냅샷 자동 갱신 (같은 날짜는 덮어씀). 시세가 빠져 저장하지 않았으면 false.
 async function autoSnapshot() {
+  renderAssets();   // 시세 요청이 실패하면 합계가 계좌 변경 전 값이다 — 저장 직전에 다시 계산한다
+  if (hasUnpricedHolding()) return false;
   if (!state.totalKRW || !isFinite(state.totalKRW)) return;
   const breakdown = state.totalsByType || {};
   const quotesUsed = {};
@@ -2709,7 +2754,7 @@ async function maybeDailySnapshot() {
   const snap = (state.snapshots || []).find((s) => s.date === today);
   const at = snap?.capturedAt ? Date.parse(snap.capturedAt) : NaN;
   if (Number.isFinite(at) && now - at < DAILY_SNAPSHOT_REFRESH_MS) return;
-  await autoSnapshot();
+  if (await autoSnapshot() === false) { lastDailySnapshotTry = 0; return; }   // 다음 폴링에서 다시 시도
   if (state.tab === 'graph') renderGraph();
 }
 
@@ -3838,6 +3883,7 @@ async function takeSnapshot() {
   const breakdown = state.totalsByType || {};
   const total = state.totalKRW;
   if (!total) { alert('자산이 비어있습니다.'); return; }
+  if (hasUnpricedHolding() && !confirm('시세를 받지 못한 종목이 0원으로 계산돼 총액이 실제보다 작습니다. 그래도 저장할까요?')) return;
   const quotesUsed = {};
   for (const a of state.accounts) {
     if (!a.ticker) continue;
@@ -4278,6 +4324,8 @@ function setupCsvImport() {
       csvState.headers = rows[bestRow];
       csvState.dataStart = bestRow + 1;
       csvState.mapping = autoMapColumns(csvState.headers);
+      // 은행·카드의 '구분' 열은 '타행이체'·'일시불'처럼 지출/수입 구분이 아니다. 자동 매핑은 마이데이터만.
+      if (preset.kind !== 'aggregator') csvState.mapping.txType = -1;
       csvState.preset = preset;
       csvState.presetKey = presetKey;
 
@@ -4437,6 +4485,7 @@ function buildTransactionsFromCsv() {
 
   const preset = csvState.preset;
   const out = [];
+  const seenKeys = new Map();   // 기본 키 → 이 파일에서 나온 횟수
   const rawRows = csvState.rows.slice(csvState.dataStart);
   for (let i = 0; i < rawRows.length; i++) {
     const r = rawRows[i];
@@ -4509,7 +4558,11 @@ function buildTransactionsFromCsv() {
     const spendCat = (type === 'expense' && window.SeedLedgerCore)
       ? window.SeedLedgerCore.classifySpend(rawCategory, desc) : undefined;
 
-    const dedupeKey = `${preset.kind}:${csvState.presetKey}:${dateStr}:${amt}:${desc.slice(0, 60)}`;
+    const baseKey = `${preset.kind}:${csvState.presetKey}:${dateStr}:${amt}:${desc.slice(0, 60)}`;
+    // 같은 날 같은 곳에서 같은 금액을 두 번 쓴 것은 별개 거래다. 첫 건의 키는 그대로 둬야 재가져오기가 중복되지 않는다.
+    const nth = (seenKeys.get(baseKey) || 0) + 1;
+    seenKeys.set(baseKey, nth);
+    const dedupeKey = nth === 1 ? baseKey : `${baseKey}:${nth}`;
     const id = 'tx-' + dateStr.replace(/-/g, '') + '-' + shortHash(dedupeKey);
 
     out.push({
@@ -4769,6 +4822,23 @@ const BROKER_META = {
   },
 };
 
+// 재동기화 결과로 기존 계좌를 갱신할 값. 조회에 실패한 구분(a.failed: stock_kr·stock_us·cash)은
+// "없다"가 아니라 "모른다"이므로 기존 값을 그대로 둔다.
+function brokerAccountUpdate(existing, a) {
+  const failed = a.failed || [];
+  const kept = (existing.holdings || []).filter((h) => failed.includes(h.assetType));
+  const upd = {
+    ...existing,
+    holdings: [...(a.holdings || []).filter((h) => !failed.includes(h.assetType)), ...kept],
+    manualUpdatedAt: a.manualUpdatedAt,
+    source: a.source || existing.source,
+  };
+  // PDF 갱신과 동일: 새 결과에 예수금이 없으면 null(삭제 신호)로 옛 예수금을 지운다(과대표시 방지).
+  if (a.cashKRW != null) upd.cashKRW = a.cashKRW;
+  else if (!failed.includes('cash')) upd.cashKRW = null;
+  return upd;
+}
+
 // 증권사 API 로 받아온 계좌를 store 에 병합.
 // dedupeKey 로 기존 항목이 있으면 holdings/cashKRW 만 갱신(재동기화), 없으면 새 계좌로 생성.
 async function mergeBrokerAccounts(accounts) {
@@ -4778,14 +4848,12 @@ async function mergeBrokerAccounts(accounts) {
     holdings += Array.isArray(a.holdings) ? a.holdings.length : 0;
     const existing = cur.find(x => (a.dedupeKey && x.dedupeKey === a.dedupeKey) || x.id === a.id);
     if (existing) {
-      const upd = { ...existing, holdings: a.holdings || [], manualUpdatedAt: a.manualUpdatedAt, source: a.source || existing.source };
-      // PDF 갱신과 동일: 새 결과에 예수금이 없으면 기존 stale 예수금을 제거(과대표시 방지).
-      if (a.cashKRW != null) upd.cashKRW = a.cashKRW;
-      else upd.cashKRW = null;  // null = 삭제 신호 (localAccountsOp 참고). delete 는 병합에서 무시된다
+      const upd = brokerAccountUpdate(existing, a);
       await apiPost(API.accounts, { op: 'update', account: upd });
       updated++;
     } else {
-      await apiPost(API.accounts, { op: 'create', account: a });
+      const { failed, ...account } = a;   // failed 는 이번 조회 결과일 뿐 저장할 값이 아니다
+      await apiPost(API.accounts, { op: 'create', account });
       created++;
     }
   }
@@ -4915,7 +4983,8 @@ function setupBrokerLink() {
       await autoSnapshot();
       renderAll();
       renderList();
-      const warnMsg = (j.warnings && j.warnings.length) ? `\n\n⚠ ${j.warnings.join('\n')}` : '';
+      const warnMsg = ((j.warnings && j.warnings.length) ? `\n\n⚠ ${j.warnings.join('\n')}` : '')
+        + (accounts.some((a) => a.failed?.length) ? '\n조회하지 못한 항목은 기존 값을 그대로 두었습니다.' : '');
       alert(`✅ ${BROKER_META[link.broker]?.label || link.broker} 동기화 완료 — 계좌 ${merged.created + merged.updated}건 · 종목 ${merged.holdings}건${warnMsg}`);
     } catch (ex) {
       if (ex.hint === 'ip_not_allowed') {
@@ -5330,7 +5399,18 @@ function buildAccountsFromCsv() {
 
   const rawRows = assetState.rows.slice(assetState.dataStart);
   const out = [];
-  const seenKeys = new Set();
+  const seenKeys = new Map();   // dedupeKey → 이 파일에서 먼저 나온 계좌
+
+  // 같은 종목이 여러 줄이면(신용·현금 구분 등) 수량을 합치고 평단을 가중평균한다.
+  const addToSeen = (key, qty, avg) => {
+    const first = seenKeys.get(key);
+    if (!first) return false;
+    const total = first.quantity + qty;
+    // 한쪽이라도 평단을 모르면 평균도 모른다 — 0(미입력)으로 둔다.
+    first.avgCost = first.avgCost > 0 && avg > 0 ? (first.avgCost * first.quantity + avg * qty) / total : 0;
+    first.quantity = total;
+    return true;
+  };
 
   if (preset.kind === 'stocks_kr' || preset.kind === 'stocks_us') {
     if (m.quantity < 0) throw new Error('수량 열을 선택해 주세요.');
@@ -5368,8 +5448,7 @@ function buildAccountsFromCsv() {
       const type = ASSET_KIND_TO_TYPE[preset.kind];
       const label = (name || ticker).slice(0, 80);
       const dedupeKey = `asset:${type}:${ticker}:${preset.institution}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
+      if (addToSeen(dedupeKey, qty, avg)) continue;
       acc = {
         id: `acc-${type}-${shortHash(dedupeKey)}`,
         type, label, ticker,
@@ -5393,8 +5472,7 @@ function buildAccountsFromCsv() {
 
       const ticker = preset.currency === 'USD' ? `${sym}-USD` : `KRW-${sym}`;
       const dedupeKey = `asset:crypto:${ticker}:${preset.institution}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
+      if (addToSeen(dedupeKey, qty, avg)) continue;
       acc = {
         id: `acc-crypto-${shortHash(dedupeKey)}`,
         type: 'crypto',
@@ -5418,20 +5496,22 @@ function buildAccountsFromCsv() {
       const pool = `${prodText} ${label}`;
 
       let type = 'savings', product = '수시입출';
-      if (/정기예금|예금/i.test(pool)) { type = 'deposit'; product = '예금'; }
+      const isLoan = /대출|loan/i.test(pool);   // '예금담보대출'이 예금으로 잡히지 않게 먼저 본다
+      if (isLoan)                      { product = '대출'; }
+      else if (/정기예금|예금/i.test(pool)) { type = 'deposit'; product = '예금'; }
       else if (/적금/i.test(pool))      { type = 'deposit'; product = '적금'; }
       else if (/파킹|세이프박스|모으기/i.test(pool)) { product = '파킹통장'; }
       else if (/CMA/i.test(pool))       { product = 'CMA'; }
-      else if (/대출|loan/i.test(pool)) { product = '대출'; }
 
-      const dedupeKey = `asset:bank:${preset.institution}:${label}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
+      // 이름이 같은 다른 계좌가 있을 수 있다. 첫 줄의 키는 그대로 둬야 재가져오기가 중복되지 않는다.
+      const baseKey = `asset:bank:${preset.institution}:${label}`;
+      let dedupeKey = baseKey;
+      for (let n = 2; seenKeys.has(dedupeKey); n++) dedupeKey = `${baseKey}:${n}`;
       acc = {
         id: `acc-${type}-${shortHash(dedupeKey)}`,
         type,
         label: label.slice(0, 80),
-        amountKRW: Math.round(bal),
+        amountKRW: isLoan ? -Math.abs(Math.round(bal)) : Math.round(bal),   // 대출은 빚이라 총자산에서 뺀다
         institution: preset.institution,
         product,
         source: assetState.presetKey,
@@ -5441,7 +5521,7 @@ function buildAccountsFromCsv() {
       if (mat) acc.maturityDate = mat;
     }
 
-    if (acc) out.push(acc);
+    if (acc) { out.push(acc); seenKeys.set(acc.dedupeKey, acc); }
   }
   return out;
 }
@@ -5520,15 +5600,17 @@ function snapshotForSync() {
 function restoreFromSyncPayload(payload) {
   if (!payload || typeof payload !== 'object') throw new Error('invalid payload');
   const known = new Set(Object.values(LS_KEYS));
-  let n = 0;
-  for (const [key, value] of Object.entries(payload)) {
-    if (!known.has(key)) continue;   // 알 수 없는 키는 무시 (보안)
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-      n++;
-    } catch {}
+  const entries = Object.entries(payload).filter(([key]) => known.has(key));   // 알 수 없는 키는 무시 (보안)
+  const before = entries.map(([key]) => [key, localStorage.getItem(key)]);
+  try {
+    for (const [key, value] of entries) localStorage.setItem(key, JSON.stringify(value));
+  } catch (e) {
+    // 일부만 복원된 장부가 다음 자동 백업으로 정상 백업을 덮는다 — 전부 되돌리고 실패로 알린다.
+    for (const [key] of before) localStorage.removeItem(key);   // 먼저 비워야 되돌릴 자리가 난다
+    for (const [key, raw] of before) if (raw != null) localStorage.setItem(key, raw);
+    throw new Error('이 기기의 저장 공간이 부족해 복원하지 못했습니다. 기존 데이터는 그대로입니다.');
   }
-  return n;
+  return entries.length;
 }
 
 async function syncFetchStatus() {

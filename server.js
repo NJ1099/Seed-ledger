@@ -668,10 +668,10 @@ async function fetchUpbitHistory(market, interval, range) {
 
 async function fetchNaverHistory(code, range) {
   const sym = /^\d{6}$/.test(code) ? `${code}.KS` : code;
-  const out = await fetchYahooHistory(sym, range.days > 180 ? '1d' : '1d', range.yahooRange);
+  const out = await fetchYahooHistory(sym, range.yahooInterval, range.yahooRange);
   if (out.ok && out.points.length) return { ...out, source: 'yahoo-ks' };
   if (/^\d{6}$/.test(code)) {
-    const out2 = await fetchYahooHistory(`${code}.KQ`, '1d', range.yahooRange);
+    const out2 = await fetchYahooHistory(`${code}.KQ`, range.yahooInterval, range.yahooRange);
     if (out2.ok && out2.points.length) return { ...out2, source: 'yahoo-kq' };
   }
   return out;
@@ -4802,7 +4802,7 @@ async function pairSet(code, pair) {
 }
 async function pairDel(code) {
   if (pairsInKv()) { await kvDel(PAIR_KV_PREFIX + code); return; }
-  await pairDel(code);
+  pendingPairs.delete(code);
 }
 /** 새 6자리 코드를 잡아 pair 를 넣는다. 못 잡으면 null. */
 async function pairReserve(pair) {
