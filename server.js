@@ -23,15 +23,6 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');   // DART corpCode.xml / document.xml 이 ZIP 으로 온다
 
-// pdfImport 는 pdfjs-dist + @napi-rs/canvas 를 쓰므로 호스트에 네이티브 의존이 필요.
-// 실패해도 나머지 기능은 살리기 위해 try-require.
-let parsePdfBuffer = null;
-try {
-  ({ parsePdfBuffer } = require('./pdfImport'));
-} catch (e) {
-  console.warn('[pdfImport] 비활성화:', e.message);
-}
-
 // brokerSync 는 Node 내장 https 만 쓰므로 네이티브 의존이 없다(항상 로드 성공 기대).
 // 증권사 Open API(토스·한국투자) 를 무상태로 프록시해 잔고를 조회한다. 키·잔고는 저장하지 않는다.
 let syncBroker = null;
@@ -1246,9 +1237,6 @@ const PDF_MAX_BYTES = 10 * 1024 * 1024;
 
 async function handleImportPdf(req, res) {
   if (req.method !== 'POST') return reply(res, 405, { ok: false, error: 'POST only' });
-  if (!parsePdfBuffer) {
-    return reply(res, 503, { ok: false, error: 'PDF 파서가 이 서버에서 비활성 상태입니다.' });
-  }
   if (rateLimited('import-pdf', clientIp(req), 5)) return replyRateLimited(res);
   let buffer;
   try {
@@ -1262,6 +1250,15 @@ async function handleImportPdf(req, res) {
   const magic = buffer.subarray(0, 5).toString('latin1');
   if (!magic.startsWith('%PDF-')) {
     return reply(res, 400, { ok: false, error: 'PDF 파일이 아닙니다 (헤더 불일치)' });
+  }
+  // pdfjs-dist + @napi-rs/canvas 로드가 무거워 여기서만 읽는다(콜드 스타트). 네이티브 의존이 없으면 이 기능만 503.
+  // 경로는 문자열 그대로 둘 것 — Vercel 이 이 require 를 따라가 파일을 번들에 넣는다.
+  let parsePdfBuffer;
+  try {
+    ({ parsePdfBuffer } = require('./pdfImport'));
+  } catch (e) {
+    logLine('error', 'pdf.load.fail', { err: String(e) });
+    return reply(res, 503, { ok: false, error: 'PDF 파서가 이 서버에서 비활성 상태입니다.' });
   }
   const password = typeof req.headers['x-pdf-password'] === 'string' ? req.headers['x-pdf-password'] : '';
   try {

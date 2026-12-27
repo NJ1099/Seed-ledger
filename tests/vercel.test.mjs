@@ -131,3 +131,35 @@ test('설정 상태에 실행 환경이 나온다', async () => {
   assert.equal(j.runtime.telegramMode, 'webhook');
   assert.equal(j.runtime.cronSecretRequired, true);
 });
+
+// ── PDF 가져오기 ──────────────────────────────────────────
+test('PDF 파서는 서버 로드 때가 아니라 PDF 가져오기에서 처음 읽는다', async () => {
+  const loaded = () => Object.keys(require.cache).some((k) => /[\\/]node_modules[\\/]pdf-parse[\\/]/.test(k));
+  assert.equal(loaded(), false, '서버 로드만으로 pdf-parse 가 읽혔다');
+
+  // 글자 한 줄짜리 최소 PDF — 지원 포맷은 아니지만 추출한 글자가 textPreview 로 돌아온다
+  const text = 'SEED LEDGER SAMPLE PDF 1234567890';
+  const stream = `BT /F1 12 Tf 20 100 Td (${text}) Tj ET`;
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objs.map((o, i) => {
+    const at = pdf.length;
+    pdf += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    return at;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.map((n) => `${String(n).padStart(10, '0')} 00000 n \n`).join('')}`;
+  pdf += `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+
+  const r = await fetch(`${BASE}/api/import-pdf`, { method: 'POST', body: pdf });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.ok(String(j.textPreview).includes(text), JSON.stringify(j));
+  assert.equal(loaded(), true);
+});
