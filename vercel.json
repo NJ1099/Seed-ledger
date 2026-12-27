@@ -8,7 +8,7 @@
   ],
   "functions": {
     "api/index.js": {
-      "includeFiles": "{data/**,node_modules/@napi-rs/**}",
+      "includeFiles": "{data/**,node_modules/@napi-rs/**,node_modules/pdf-parse/dist/pdf-parse/cjs/pdf.worker.mjs}",
       "maxDuration": 60
     }
   },
