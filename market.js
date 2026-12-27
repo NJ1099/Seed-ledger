@@ -68,26 +68,35 @@
   // ---------- 데이터 ----------
   async function load(view, mkt, { force = false } = {}) {
     const key = `${view}:${mkt}`;
-    if (ui.loading.has(key)) return;
-    ui.loading.add(key);
+    const sort = view === 'sectors' ? ui.sort[mkt] : '';
+    const loadKey = `${key}:${sort}`;
+    if (ui.loading.has(loadKey)) return;
+    ui.loading.add(loadKey);
+    // 기다리는 동안 정렬이 바뀌었으면 버리고, 실패면 같은 정렬의 이전 값을 남긴다.
+    const store = (j) => {
+      if (sort && ui.sort[mkt] !== sort) return;
+      const old = ui.data[key];
+      ui.data[key] = !j.ok && old && old.ok && old.sort === sort ? { ...old, stale: true } : { ...j, sort };
+    };
     const qs = new URLSearchParams({ mkt });
-    if (view === 'sectors') qs.set('sort', ui.sort[mkt]);
+    if (sort) qs.set('sort', sort);
     if (force) qs.set('force', '1');
     try {
       const r = await fetch(`/api/market/${view}?${qs}`);
       const j = await r.json().catch(() => ({ ok: false, error: `http ${r.status}` }));
-      ui.data[key] = j;
+      store(j || { ok: false });
       if (j && j.status) ui.status = j.status;
     } catch (e) {
-      ui.data[key] = { ok: false, error: '네트워크 오류' };
+      store({ ok: false, error: '네트워크 오류' });
     } finally {
-      ui.loading.delete(key);
+      ui.loading.delete(loadKey);
     }
   }
 
   async function refresh(force) {
     if (!ui.active) return;
     const view = ui.sub;
+    if (force) histCache.clear();
     renderShell();
     await Promise.all(['kr', 'us'].map(m => load(view, m, { force })));
     if (ui.sub === view && ui.active) renderBody();
@@ -356,10 +365,16 @@
   }
 
   // ---------- 차트 ----------
-  async function fetchHistory(type, ticker, range) {
-    const r = await fetch(`/api/history?type=${encodeURIComponent(type)}&ticker=${encodeURIComponent(ticker)}&range=${encodeURIComponent(range)}`);
-    const j = await r.json().catch(() => ({ ok: false }));
-    return j && j.ok ? j.points || [] : null;
+  // 다시 그릴 때마다(기간 변경·창 크기·재진입) 차트 전부를 새로 받지 않게 55초 들고 있는다.
+  const histCache = new Map();   // 주소 → { at, points: Promise }
+  function fetchHistory(type, ticker, range) {
+    const url = `/api/history?type=${encodeURIComponent(type)}&ticker=${encodeURIComponent(ticker)}&range=${encodeURIComponent(range)}`;
+    const hit = histCache.get(url);
+    if (hit && Date.now() - hit.at < 55_000) return hit.points;
+    const points = fetch(url).then(r => r.json()).then(j => (j && j.ok ? j.points || [] : null)).catch(() => null);
+    histCache.set(url, { at: Date.now(), points });
+    points.then(p => { if (!p) histCache.delete(url); });
+    return points;
   }
 
   function drawArea(canvas, points, { range = '1d', height = 150 } = {}) {

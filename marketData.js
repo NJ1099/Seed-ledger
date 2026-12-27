@@ -418,15 +418,16 @@ async function mapLimit(items, limit, fn) {
 }
 
 function createMarketService(deps) {
-  const { httpsGet, httpsGetBuffer, fetchYahoo, getYahooSession, fetchNews, logLine = () => {}, browserUA } = deps;
+  const { httpsGet, httpsGetBuffer, fetchYahoo, getYahooSession, fetchNews, logLine = () => {}, browserUA, awaitRefresh = false } = deps;
   const cache = new Map();   // key → { at, data }
   const inflight = new Map();
   const NAVER_HDR = { Referer: 'https://finance.naver.com/', 'User-Agent': browserUA || 'Mozilla/5.0' };
 
   // 신선하면 그대로, 낡았으면 낡은 값을 주고 뒤에서 갱신(사용자는 기다리지 않는다).
+  // 서버리스(awaitRefresh)는 응답 뒤 작업이 멈출 수 있어 갱신을 기다린다.
   async function cached(key, ttl, loader, { force = false } = {}) {
     const hit = cache.get(key);
-    const fresh = hit && Date.now() - hit.at < ttl;
+    const fresh = hit && Date.now() - hit.at < (hit.data.partial ? 30_000 : ttl);
     if (hit && fresh && !force) return { ...hit.data, cached: true };
     const run = () => {
       if (inflight.has(key)) return inflight.get(key);
@@ -440,7 +441,7 @@ function createMarketService(deps) {
       inflight.set(key, p);
       return p;
     };
-    if (hit && !force) {
+    if (hit && !force && !awaitRefresh) {
       run().catch(() => {});
       return { ...hit.data, cached: true, stale: true };
     }
@@ -450,20 +451,27 @@ function createMarketService(deps) {
   }
 
   // ---- 국장: 업종 전체 → 종목 ----
+  const lastDetails = new Map();   // 업종 번호 → 마지막으로 읽은 종목. 한 업종만 실패했을 때 메운다
   async function loadKrUniverse() {
     const list = await httpsGetBuffer('https://finance.naver.com/sise/sise_group.naver?type=upjong', { headers: NAVER_HDR, timeoutMs: 8000 });
     if (!list.ok) return { ok: false, error: `naver upjong http ${list.status}` };
     const sectors = parseUpjongList(list.body);
     if (!sectors.length) return { ok: false, error: 'naver upjong parse empty' };
     const details = {};
+    const failed = [];
     await mapLimit(sectors, 6, async (s) => {
-      const r = await httpsGetBuffer(`https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no=${s.no}`, { headers: NAVER_HDR, timeoutMs: 8000 });
-      details[s.no] = r.ok ? parseUpjongDetail(r.body) : [];
+      const read = () => httpsGetBuffer(`https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no=${s.no}`, { headers: NAVER_HDR, timeoutMs: 8000 });
+      let r = await read();
+      if (!r.ok) r = await read();
+      if (r.ok) lastDetails.set(s.no, parseUpjongDetail(r.body));
+      else if (!lastDetails.has(s.no)) failed.push(s.no);
+      details[s.no] = lastDetails.get(s.no) || [];
     });
+    if (failed.length) logLine('warn', 'market.kr.partial', { failed: failed.length });
     const universe = buildKrUniverse(sectors, details);
     if (!universe.stocks.length) return { ok: false, error: 'naver upjong detail empty' };
     logLine('info', 'market.kr.universe', { sectors: sectors.length, stocks: universe.stocks.length });
-    return { ok: true, universe, source: 'naver-upjong' };
+    return { ok: true, universe, source: 'naver-upjong', partial: failed.length > 0 };
   }
   const krUniverse = (force) => cached('kr-universe', 3 * 60 * 1000, loadKrUniverse, { force });
 
@@ -483,7 +491,7 @@ function createMarketService(deps) {
       // crumb 실패 → 종목별 v8 chart 메타 (시가총액 없음)
       source = 'yahoo-chart';
       const rows = await mapLimit(symbols, 8, async (sym) => {
-        const r = await httpsGet(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=5d`, { timeoutMs: 8000 });
+        const r = await httpsGet(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d`, { timeoutMs: 8000 });
         if (!r.ok) return null;
         try { return parseYahooChartMeta(sym, JSON.parse(r.body)); } catch (e) { return null; }
       });
@@ -641,5 +649,5 @@ module.exports = {
   buildKrUniverse, krLeaders, krSectorsPayload, buildTreemapGroups, sortSectors,
   parseYahooQuotes, parseYahooScreener, parseYahooChartMeta, usLeaders, usSectorsPayload, usVolumeSurge,
   US_SECTORS, OVERVIEW, NEWS_QUERY,
-  createMarketService,
+  createMarketService, mapLimit,
 };

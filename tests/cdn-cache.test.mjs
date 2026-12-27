@@ -5,7 +5,7 @@ import { test, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,7 @@ process.env.NODE_ENV = 'test';
 process.env.TELEGRAM_BOT_TOKEN = '000000:test-fake-token';
 process.env.DATA_GO_KR_SERVICE_KEY = 'x'.repeat(40);
 
+const splitAt = (b) => Math.max(0, b.findIndex((x) => x > 0x7f)) + 1;   // 첫 한글 글자의 둘째 바이트 앞
 let answer = () => null;   // (host, path) → 응답 본문, null 이면 500
 require('node:https').request = (opts, onRes) => {
   const req = new EventEmitter();
@@ -31,7 +32,8 @@ require('node:https').request = (opts, onRes) => {
     res.statusCode = body == null ? 500 : 200;
     res.headers = {};
     onRes(res);
-    if (body != null) res.emit('data', Buffer.from(body));
+    // 두 조각으로 나눠 보낸다 — 한글 한가운데가 잘려도 깨지지 않아야 한다.
+    if (body != null) { const b = Buffer.from(body); const at = splitAt(b); res.emit('data', b.subarray(0, at)); res.emit('data', b.subarray(at)); }
     res.emit('end');
   });
   return req;
@@ -104,6 +106,98 @@ test('빈 결과·오류는 no-store', async () => {
   assert.deepEqual([post.status, post.cc], [405, 'no-store']);
 });
 
+const emptyCache = () => writeFileSync(CACHE_FILE, JSON.stringify({ updatedAt: '', quotes: {} }));
+const readCache = () => JSON.parse(readFileSync(CACHE_FILE, 'utf8')).quotes;
+
+test('history: 업비트 캔들은 고른 기간만큼만, 야후에는 BRK.B 를 BRK-B 로 묻는다', async () => {
+  const DAY = 86400_000;
+  const step = { 'minutes/10': DAY / 144, 'minutes/60': DAY / 24, days: DAY, weeks: 7 * DAY, months: 30 * DAY };
+  const seen = [];
+  answer = (host, p) => {
+    seen.push(p);
+    const m = /candles\/([a-z]+(?:\/\d+)?)\?.*count=(\d+)/.exec(p);
+    if (!m) return null;
+    return JSON.stringify(Array.from({ length: Math.min(+m[2], 200) }, (_, i) => ({
+      candle_date_time_utc: new Date(Date.now() - i * (step[m[1]] || DAY / 288)).toISOString().slice(0, 19), trade_price: 1,
+    })));
+  };
+  for (const [range, days] of [['1d', 1], ['1w', 7], ['1mo', 30], ['6mo', 180], ['1y', 365], ['5y', 1825]]) {
+    const { points } = (await cc(`/api/history?type=crypto&ticker=KRW-BTC&range=${range}`)).body;
+    const span = (points.at(-1).t - points[0].t) / DAY;
+    assert.ok(span <= days && span > days * 0.9, `${range}: ${span}일치`);
+  }
+  await cc('/api/history?type=stock_us&ticker=BRK.B&range=1mo');
+  assert.match(seen.at(-1), /chart\/BRK-B\?/);
+});
+
+test('뉴스: 먼저 온 요청의 건수가 다른 요청에 넘어가지 않는다', async () => {
+  emptyCache();
+  answer = (host) => (host === 'news.google.com'
+    ? `<rss><channel>${Array.from({ length: 12 }, (_, i) => `<item><title>기사 ${i}</title><link>https://example.com/${i}</link></item>`).join('')}</channel></rss>` : null);
+  assert.equal((await cc('/api/stock-news?limit=1')).body.news.length, 1);
+  const r = (await cc('/api/stock-news?limit=10')).body;
+  assert.deepEqual([r.cached, r.news.length], [true, 10]);
+  assert.match(r.news[0].title, /^기사 \d+$/, '조각 경계의 한글이 깨졌다');
+});
+
+test('급락 목록에 등락률 없는 종목이 끼지 않는다', async () => {
+  emptyCache();
+  answer = (host, p) => (/KOSPI/.test(p) ? JSON.stringify({ stocks: [
+    { itemCode: '000001', stockName: '모름', closePrice: '10' },
+    { itemCode: '000002', stockName: '하락', closePrice: '10', fluctuationsRatio: '-3' },
+  ] }) : null);
+  const r = (await cc('/api/stock-movers?market=kr')).body;
+  assert.deepEqual(r.losers.map((x) => x.code), ['000002']);
+});
+
+test('시세: 야후를 기다리는 동안 저장된 다른 캐시를 지우지 않는다', async () => {
+  emptyCache();
+  const chart = JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 7, chartPreviousClose: 7 } }] } });
+  answer = () => { writeFileSync(CACHE_FILE, JSON.stringify({ updatedAt: '', quotes: { __movers_kr: { _ts: Date.now(), payload: {} } } })); return chart; };
+  await cc('/api/quotes', { method: 'POST', body: JSON.stringify({ tickers: [{ type: 'stock_us', ticker: 'AAPL' }] }) });
+  assert.deepEqual(Object.keys(readCache()).sort(), ['AAPL', 'USDKRW', '__movers_kr']);
+});
+
+test('연기금: 목록을 끝 페이지까지 읽고, 일부 실패한 결과는 CDN 에 안 남긴다', async (t) => {
+  emptyCache();
+  process.env.DART_API_KEY = 'k'.repeat(40);
+  t.after(() => { delete process.env.DART_API_KEY; });
+  let major = 0, inFlight = 0, maxInFlight = 0, broken = true;
+  const pages = [];
+  answer = (host, p) => {
+    const page = /page_no=(\d+)/.exec(p);
+    if (page) {
+      pages.push(+page[1]);
+      const list = [{ flr_nm: '국민연금공단', corp_code: `c${page[1]}`, corp_name: `회사${page[1]}`, rcept_no: `r${page[1]}`, rcept_dt: '20270101', stock_code: '000001' }];
+      return JSON.stringify({ status: '000', total_page: 8, list });
+    }
+    const corp = /corp_code=c(\d+)/.exec(p);
+    if (!corp) return null;
+    major++; maxInFlight = Math.max(maxInFlight, ++inFlight); setImmediate(() => { inFlight--; });
+    if (broken && corp[1] === '3') return null;
+    return JSON.stringify({ status: '000', list: [{ rcept_no: `r${corp[1]}`, stkqy: '10', stkqy_irds: '1', stkrt: '5' }] });
+  };
+  const url = '/api/pension-flows?days=30&source=dart';
+  const r = await cc(url);
+  assert.deepEqual(pages.sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual([r.body.rows.length, major, r.body.dartMeta.partial, r.cc], [8, 8, true, 'no-store']);
+  assert.ok(maxInFlight > 1 && maxInFlight <= 5, `동시 ${maxInFlight}`);
+  // 10분 안에는 그대로 쓰고, 지나면 다시 읽어 완전한 결과가 하루 남는다.
+  assert.equal((await cc(url)).cc, 'no-store');
+  assert.equal(major, 8);
+  broken = false;
+  const later = Date.now() + 11 * 60_000;
+  t.mock.method(Date, 'now', () => later);
+  assertCdn((await cc(url)).cc, 24 * 3600, 'pension');
+});
+
+test('동기화 상태는 텔레그램을 부르지 않는다', async () => {
+  const hosts = [];
+  answer = (host) => { hosts.push(host); return null; };
+  assert.equal((await cc('/api/sync/status')).body.enabled, true);
+  assert.deepEqual(hosts, []);
+});
+
 test('history: 점이 있으면 60초 이하, 비었거나 429 면 no-store', async () => {
   const chart = (timestamp, close) => JSON.stringify({ chart: { result: [{ timestamp, meta: {}, indicators: { quote: [{ close }] } }] } });
   const url = '/api/history?type=stock_us&ticker=AAPL&range=1mo';
@@ -128,6 +222,24 @@ test('sidecar: 뉴스를 못 읽은 추정값은 no-store, 읽었으면 30초 �
     ? '<rss><channel><item><title>사이드카 뉴스</title><link>https://example.com/a</link></item></channel></rss>' : null);
   assertCdn((await cc('/api/sidecar')).cc, 30, 'sidecar');
   assertCdn((await cc('/api/sidecar')).cc, 30, 'sidecar 메모리');
+});
+
+test('sidecar: 한 시장이 끝난 뒤 다른 시장에서 발동하면 다시 잡는다', async (t) => {
+  // 2099-01-05(월) KST. 09:05 코스닥 → 10:30 코스피.
+  const kst = (hhmm) => Date.parse(`2099-01-05T${hhmm}:00+09:00`);
+  t.mock.timers.enable({ apis: ['Date'], now: kst('09:00') });
+  const at = (hhmm) => t.mock.timers.setTime(kst(hhmm));
+  const item = (title, hhmm) => `<item><title>${title}</title><link>https://example.com/${hhmm}</link><pubDate>${new Date(kst(hhmm)).toUTCString()}</pubDate></item>`;
+  const items = [item('[속보] 코스닥 매도 사이드카 발동', '09:05')];
+  answer = (host) => (host === 'news.google.com' ? `<rss><channel>${items.join('')}</channel></rss>` : null);
+  const get = async () => { const { status, time, today } = (await cc('/api/sidecar')).body; return [status, time, today && today.market]; };
+  at('09:06');
+  assert.deepEqual(await get(), ['sell', '09:05', 'kosdaq']);
+  at('09:20');
+  assert.deepEqual(await get(), ['normal', null, 'kosdaq']);
+  items.push(item('[속보] 코스피 매도 사이드카 발동', '10:30'));
+  at('10:31');
+  assert.deepEqual(await get(), ['sell', '10:30', 'kospi']);
 });
 
 test('사용자·운영 라우트에는 CDN 캐시가 붙지 않는다', async () => {

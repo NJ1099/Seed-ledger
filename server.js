@@ -343,10 +343,10 @@ function httpsGet(url, { timeoutMs = 6000, headers = {} } = {}) {
         timeout: timeoutMs,
       };
       const req = https.request(opts, (r) => {
-        let data = '';
-        r.on('data', (c) => { data += c.toString('utf8'); });
+        const chunks = [];   // 다 모아서 디코딩한다 — 청크 경계에 걸린 한글이 깨지지 않게
+        r.on('data', (c) => chunks.push(c));
         // headers 도 함께 넘긴다 — Yahoo crumb 세션이 set-cookie 를 필요로 한다.
-        r.on('end', () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, body: data, headers: r.headers || {} }));
+        r.on('end', () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: r.headers || {} }));
       });
       req.on('error', (e) => resolve({ ok: false, status: 0, body: '', headers: {}, error: String(e) }));
       req.on('timeout', () => { try { req.destroy(new Error('timeout')); } catch {} });
@@ -383,9 +383,9 @@ function httpsPostForm(url, formObj, { timeoutMs = 10_000, headers = {} } = {}) 
         timeout: timeoutMs,
       };
       const req = https.request(opts, (r) => {
-        let data = '';
-        r.on('data', (c) => { data += c.toString('utf8'); });
-        r.on('end', () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, body: data }));
+        const chunks = [];   // 다 모아서 디코딩한다 — 청크 경계에 걸린 한글이 깨지지 않게
+        r.on('data', (c) => chunks.push(c));
+        r.on('end', () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
       });
       req.on('error', (e) => resolve({ ok: false, status: 0, body: '', error: String(e) }));
       req.on('timeout', () => { try { req.destroy(new Error('timeout')); } catch {} });
@@ -416,9 +416,9 @@ function httpsPostJson(url, body, { timeoutMs = 8000, headers = {} } = {}) {
         timeout: timeoutMs,
       };
       const req = https.request(opts, (r) => {
-        let data = '';
-        r.on('data', (c) => { data += c.toString('utf8'); });
-        r.on('end', () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, body: data }));
+        const chunks = [];   // 다 모아서 디코딩한다 — 청크 경계에 걸린 한글이 깨지지 않게
+        r.on('data', (c) => chunks.push(c));
+        r.on('end', () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
       });
       req.on('error', (e) => resolve({ ok: false, status: 0, body: '', error: String(e) }));
       req.on('timeout', () => { try { req.destroy(new Error('timeout')); } catch {} });
@@ -612,8 +612,11 @@ async function fetchNaver(codes) {
   return out;
 }
 
+// 야후는 클래스 주식을 BRK-B 로 적는다(우리 장부·종목 목록은 BRK.B).
+const yahooSymbol = (s) => String(s).replace(/^([A-Z]{1,5})\.([AB])$/, '$1-$2');
+
 async function fetchYahooHistory(symbol, interval, range) {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}`;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}`;
   const r = await httpsGet(url, { timeoutMs: 8000 });
   if (!r.ok) {
     return { ok: false, error: `yahoo http ${r.status}`, source: 'yahoo' };
@@ -642,16 +645,11 @@ async function fetchYahooHistory(symbol, interval, range) {
   }
 }
 
-async function fetchUpbitHistory(market, interval, range) {
-  let endpoint;
-  let count = 200;
-  if (interval === '1d' || interval === 'day') {
-    endpoint = `https://api.upbit.com/v1/candles/days?market=${encodeURIComponent(market)}&count=${count}`;
-  } else if (interval === '1h' || interval === '60m') {
-    endpoint = `https://api.upbit.com/v1/candles/minutes/60?market=${encodeURIComponent(market)}&count=${count}`;
-  } else {
-    endpoint = `https://api.upbit.com/v1/candles/minutes/5?market=${encodeURIComponent(market)}&count=${count}`;
-  }
+async function fetchUpbitHistory(market, days) {
+  // 업비트는 한 번에 200개까지라 기간마다 캔들 크기를 바꾼다.
+  const [unit, count] = days <= 1 ? ['minutes/10', 145] : days <= 7 ? ['minutes/60', 169]
+    : days <= 180 ? ['days', days + 1] : days <= 365 ? ['weeks', 54] : ['months', 61];
+  const endpoint = `https://api.upbit.com/v1/candles/${unit}?market=${encodeURIComponent(market)}&count=${count}`;
   const r = await httpsGet(endpoint, { timeoutMs: 8000 });
   if (!r.ok) return { ok: false, error: `upbit http ${r.status}`, source: 'upbit' };
   try {
@@ -659,6 +657,8 @@ async function fetchUpbitHistory(market, interval, range) {
     if (!Array.isArray(arr)) return { ok: false, error: 'not array' };
     const points = arr
       .map(it => ({ t: new Date(it.candle_date_time_utc + 'Z').getTime(), c: it.trade_price }))
+      // 거래가 뜸한 코인은 빈 캔들이 빠져 같은 개수라도 기간이 길어진다.
+      .filter(p => p.t >= Date.now() - days * 86400_000)
       .sort((a, b) => a.t - b.t);
     return { ok: true, points, currency: 'KRW', source: 'upbit' };
   } catch (e) {
@@ -711,8 +711,7 @@ async function handleHistory(req, res) {
       result = await fetchNaverHistory(ticker, rg);
     } else if (type === 'crypto') {
       if (ticker.startsWith('KRW-')) {
-        const upInterval = rg.days <= 1 ? '5m' : (rg.days <= 7 ? '1h' : '1d');
-        result = await fetchUpbitHistory(ticker, upInterval, rg);
+        result = await fetchUpbitHistory(ticker, rg.days);
         if (!result.ok || !result.points.length) {
           const bare = ticker.replace(/^KRW-/, '');
           const yh = await fetchYahooHistory(`${bare}-USD`, rg.yahooInterval, rg.yahooRange);
@@ -750,7 +749,7 @@ async function handleHistory(req, res) {
 async function fetchYahoo(symbols) {
   const out = {};
   await Promise.all(symbols.map(async (sym) => {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`;
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(sym))}?interval=1m&range=1d`;
     const r = await httpsGet(url);
     if (!r.ok) {
       logLine('warn', 'yahoo.http', { sym, status: r.status, err: r.error || null });
@@ -831,7 +830,7 @@ async function fetchYahooEarnings(symbol) {
   let sess = await getYahooSession();
   if (!sess) return null;
   const call = async (s) => httpsGet(
-    `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}`
+    `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(yahooSymbol(symbol))}`
     + `?modules=calendarEvents,price&crumb=${encodeURIComponent(s.crumb)}`,
     { timeoutMs: 8000, headers: { 'User-Agent': YF_UA, Cookie: s.cookie } }
   );
@@ -976,8 +975,11 @@ async function fetchDartEarningsDate(stockCode) {
   if (!dartConfigured()) return null;
 
   const miss = (data) => { __dartEarningsCache.set(stockCode, { at: Date.now(), data }); return data; };
+  // 일시 장애는 '예고 없음'과 다르다 — 12시간이 아니라 10분 뒤에 다시 물어본다.
+  const retrySoon = () => { __dartEarningsCache.set(stockCode, { at: Date.now() - DART_EARNINGS_TTL + 10 * 60_000, data: null }); return null; };
   const index = await getDartCorpIndex();
-  const corp = index && index[stockCode];
+  if (!index) return retrySoon();
+  const corp = index[stockCode];
   if (!corp) return miss(null);
 
   // 예고 공시는 실적 2~4주 전에 나온다. 정정공시까지 잡히도록 넉넉히 150일.
@@ -1005,14 +1007,15 @@ async function fetchDartEarningsDate(stockCode) {
   pre.sort((a, b) => String(b.rcept_dt).localeCompare(String(a.rcept_dt)));
 
   const today = ymdFromKST(0).replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3');
+  let failed = false;
   for (const item of pre.slice(0, 3)) {
     const doc = await httpsGetRaw(
       `https://opendart.fss.or.kr/api/document.xml?crtfc_key=${dartKey()}&rcept_no=${encodeURIComponent(item.rcept_no)}`,
       { timeoutMs: 10_000 }
     );
-    if (!doc.ok || !doc.body) continue;
+    if (!doc.ok || !doc.body) { failed = true; continue; }
     const xml = unzipSingleFile(doc.body);
-    if (!xml) continue;
+    if (!xml) { failed = true; continue; }
     const parsed = parseDartEarningsBody(xml.toString('utf8'));
     if (!parsed) continue;
     // 이미 지난 분기의 예고는 버린다 — 다음 분기 예고가 아직 안 나온 상태일 수 있다.
@@ -1026,7 +1029,7 @@ async function fetchDartEarningsDate(stockCode) {
       source: 'dart',
     });
   }
-  return miss(null);
+  return failed ? retrySoon() : miss(null);
 }
 
 // 국내 종목은 6자리 코드라 거래소 접미사를 알 수 없다 — .KS 먼저, 없으면 .KQ.
@@ -1139,7 +1142,7 @@ async function handleQuotes(req, res) {
   const isUsdCrypto = (t) => t?.type === 'crypto' && typeof t.ticker === 'string' && t.ticker.endsWith('-USD');
   const needFx = tickers.some(t => t?.type === 'stock_us' || isUsdCrypto(t));
 
-  const cache = readJSON(QUOTE_CACHE_FILE, { updatedAt: '', quotes: {} });
+  let cache = readJSON(QUOTE_CACHE_FILE, { updatedAt: '', quotes: {} });
   const TTL = { crypto: 10_000, stock_kr: 30_000, stock_us: 60_000, fx: 60_000, index: 60_000 };
   const now = Date.now();
   const freshEnough = (entry, ttl) => entry && entry.ts && (now - new Date(entry.ts).getTime() < ttl);
@@ -1173,6 +1176,8 @@ async function handleQuotes(req, res) {
     needNaver.length ? fetchNaver(needNaver) : Promise.resolve({}),
     needYahoo.length ? fetchYahoo(needYahoo) : Promise.resolve({}),
   ]);
+  // 기다리는 동안 다른 요청이 저장한 캐시를 옛 사본으로 덮지 않게 다시 읽는다.
+  cache = readJSON(QUOTE_CACHE_FILE, cache);
 
   for (const [k, v] of Object.entries(upbitRes)) cache.quotes[k] = v;
   for (const [k, v] of Object.entries(naverRes)) cache.quotes[k] = v;
@@ -1582,7 +1587,7 @@ async function handleIndices(req, res) {
 // 판정 기준이 아니라 보조(툴팁 컨텍스트)로만 사용한다.
 let _sidecarCache = { ts: 0, payload: null, cdnTtl: 0 };
 const SIDECAR_TTL = 30_000;
-let _sidecarLatch = { date: null, trigger: null };   // 뉴스 일시 누락 대비 메모리 래치
+let _sidecarLatch = { date: null, triggers: {} };    // 뉴스 일시 누락 대비 메모리 래치. 시장별 최초 발동(시장을 모르면 any)
 const SIDECAR_WINDOW_MIN = 6;                          // 발동 후 active 로 보는 시간(5분 + 버퍼)
 
 const SIDECAR_NOTE = '네이버 속보 기반 코스피·코스닥 사이드카 발동/해제 실시간 판정 (현물 등락률은 참고용)';
@@ -1665,7 +1670,7 @@ async function handleSidecar(req, res) {
     const dow = new Date(today + 'T00:00:00Z').getUTCDay();
     const marketOpen = dow >= 1 && dow <= 5 && nowMin >= (9 * 60) && nowMin <= (15 * 60 + 30);
 
-    if (_sidecarLatch.date !== today) _sidecarLatch = { date: today, trigger: null };
+    if (_sidecarLatch.date !== today) _sidecarLatch = { date: today, triggers: {} };
 
     // 뉴스(판정 기준) + 현물 등락률(툴팁 보조) 병렬 — 둘 다 best-effort.
     const [newsRes, spot] = await Promise.all([
@@ -1679,25 +1684,32 @@ async function handleSidecar(req, res) {
     const kospiPct = calcPct(ks);
     const kosdaqPct = calcPct(kq);
 
-    // 오늘 '최초' 발동 이벤트 — 사이드카는 1일 1회라, 가장 이른 속보가 실제 발동 시각에 가장 근접.
+    // 시장별 오늘 '최초' 발동 이벤트 — 사이드카는 시장마다 1일 1회라, 가장 이른 속보가 실제 발동 시각에 가장 근접.
     // (최신 기사를 쓰면 마감 후 리캡 기사의 pubDate 가 잡혀 시각이 틀리고 가짜 active 가 생김)
-    const triggers = newsRes.events.filter(e => e.type === 'trigger' && e.direction);
+    // 메모리 래치에 병합한다 (뉴스가 잠깐 비어도 발동 사실 유지) — 더 이른 발동을 보존.
     const releases = newsRes.events.filter(e => e.type === 'release');
-    let firstTrigger = null;
-    for (const t of triggers) if (!firstTrigger || t.timeMin < firstTrigger.timeMin) firstTrigger = t;
-    // 메모리 래치 병합 (뉴스가 잠깐 비어도 발동 사실 유지) — 더 이른 발동을 보존.
-    if (firstTrigger && (!_sidecarLatch.trigger || firstTrigger.timeMin < _sidecarLatch.trigger.timeMin)) {
-      _sidecarLatch.trigger = firstTrigger;
+    const latched = _sidecarLatch.triggers;
+    for (const t of newsRes.events) {
+      if (t.type !== 'trigger' || !t.direction) continue;
+      const key = t.market || 'any';
+      if (!latched[key] || t.timeMin < latched[key].timeMin) latched[key] = t;
     }
-    const effTrigger = _sidecarLatch.trigger || firstTrigger;
+    // 시장을 못 읽은 기사는 다른 후보가 없을 때만 쓴다(같은 발동의 뒤늦은 기사일 수 있다).
+    const known = [latched.kospi, latched.kosdaq].filter(Boolean);
+    // 해제: 발동 이후 같은 시장의 해제 기사 존재 OR 5분(+버퍼) 경과
+    const isReleased = (t) => {
+      const elapsed = nowMin - t.timeMin;
+      return elapsed > SIDECAR_WINDOW_MIN || elapsed < 0
+        || releases.some(r => r.timeMin >= t.timeMin && (!r.market || !t.market || r.market === t.market));
+    };
+    // 진행 중인 것을 먼저, 없으면 가장 최근 발동.
+    const effTrigger = (known.length ? known : [latched.any].filter(Boolean))
+      .sort((a, b) => (isReleased(a) - isReleased(b)) || (b.timeMin - a.timeMin))[0] || null;
 
     let status, time = null, active = false, today_ = null;
 
     if (effTrigger) {
-      // 해제: 발동 이후 해제 기사 존재 OR 5분(+버퍼) 경과
-      const hasLaterRelease = releases.some(r => r.timeMin >= effTrigger.timeMin);
-      const elapsed = nowMin - effTrigger.timeMin;
-      const released = hasLaterRelease || elapsed > SIDECAR_WINDOW_MIN || elapsed < 0;
+      const released = isReleased(effTrigger);
       active = !released;
       today_ = { fired: true, direction: effTrigger.direction, market: effTrigger.market, time: effTrigger.hhmm, released };
       if (active) { status = effTrigger.direction; time = effTrigger.hhmm; }
@@ -1849,18 +1861,14 @@ async function fetchMoversForMarket(market, direction) {
   const exchanges = MARKET_EXCHANGES[market] || [];
   // 거래소별 동시 호출 → 결과 병합 → changePct 기준 정렬 → Top 5.
   const results = await Promise.all(exchanges.map(ex => fetchExchangeMovers(ex, direction)));
-  const merged = results.flat();
+  const merged = results.flat().filter(x => x.changePct != null);   // 등락률이 없으면 순위를 매길 수 없다
   if (merged.length === 0 && market === 'kr') {
     // 정식 API 가 모두 실패하면 EUC-KR HTML 디코딩으로 폴백 (국내만).
     const html = await fetchNaverHtmlMovers(direction);
     if (html.length) return html.slice(0, 5);
   }
   // 정렬: 상승은 changePct 내림차순, 하락은 오름차순.
-  merged.sort((a, b) => {
-    const ax = a.changePct == null ? -Infinity : a.changePct;
-    const bx = b.changePct == null ? -Infinity : b.changePct;
-    return direction === 'up' ? bx - ax : ax - bx;
-  });
+  merged.sort((a, b) => (direction === 'up' ? b.changePct - a.changePct : a.changePct - b.changePct));
   return merged.slice(0, 5);
 }
 
@@ -2736,7 +2744,7 @@ async function fetchStockNews(limit, query) {
 
 // ---------- 주식 하위 메뉴 (주도주 · 주도섹터 · 시장종합 · 증시지도 · 수급 · 뉴스) ----------
 // 파서와 집계는 marketData.js 에 있다. 여기서는 http 헬퍼를 넘겨 주고 라우팅만 한다.
-const { createMarketService } = require('./marketData');
+const { createMarketService, mapLimit } = require('./marketData');
 const marketService = createMarketService({
   httpsGet,
   httpsGetBuffer,
@@ -2744,17 +2752,19 @@ const marketService = createMarketService({
   getYahooSession,
   logLine,
   browserUA: BROWSER_UA,
+  awaitRefresh: IS_SERVERLESS,
   // 국장/미장 뉴스를 나눠 보여야 하므로 검색어가 반영되는 경로를 먼저 쓴다.
   //   네이버 검색 API 키가 있으면 그것(fetchStockNews 가 키 있을 때 검색어를 쓴다),
   //   없으면 Google 뉴스 RSS 검색 → 그래도 비면 네이버 금융 주요뉴스.
   fetchNews: async (query, limit) => {
-    if (process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET) {
+    const hasKey = !!(process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET);
+    if (hasKey) {
       const out = await fetchStockNews(limit, query);
       if (out.length) return out;
     }
     const g = await fetchGoogleNewsRss(query, limit);
     if (g && g.length) return sortNewsByPublishedDesc(g);
-    return fetchStockNews(limit, query);
+    return hasKey ? [] : fetchStockNews(limit, query);   // 키가 있으면 방금 실패한 것과 같은 요청이다
   },
 });
 
@@ -2801,19 +2811,21 @@ async function handleStockNews(req, res) {
   const query = (url.searchParams.get('q') || '').trim().slice(0, 80);
   const cacheKey = query ? `__news:${query.toLowerCase()}` : '__news';
   const { entry, stale } = getStockCacheEntry(cacheKey, STOCK_TAB_TTL.news);
+  // 캐시에는 limit 상한만큼 담고 응답에서 자른다 — 먼저 온 요청의 건수가 남에게 넘어가지 않게.
+  const cut = (p) => ({ ...p, news: p.news.slice(0, limit) });
   if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, STOCK_TAB_TTL.news);
+    return reply(res, 200, { ok: true, ...cut(entry.payload), cached: true }, STOCK_TAB_TTL.news);
   }
-  const news = await fetchStockNews(limit, query);
+  const news = await fetchStockNews(30, query);
   const payload = { news, query, ts: nowKST() };
   if (news.length) {
     writeStockCacheKey(cacheKey, payload);
     logLine('info', 'news.ok', { count: news.length, query });
   } else {
     logLine('warn', 'news.fail', { query });
-    if (entry) return reply(res, 200, { ok: true, ...entry.payload, cached: true, stale: true });
+    if (entry) return reply(res, 200, { ok: true, ...cut(entry.payload), cached: true, stale: true });
   }
-  reply(res, 200, { ok: true, ...payload }, news.length ? STOCK_TAB_TTL.news : 0);
+  reply(res, 200, { ok: true, ...cut(payload) }, news.length ? STOCK_TAB_TTL.news : 0);
 }
 
 
@@ -2893,19 +2905,21 @@ function parseDartSignedNumber(s) {
   return Number.isFinite(n) ? n : null;
 }
 
+const DART_LIST_MAX_PAGES = 30;   // 3,000건. 대량보유보고는 하루 평균 ~30건이라 90일치 정도
+
 async function fetchDartList(daysBack) {
   const bgnDe = ymdFromKST(daysBack);
   const endDe = ymdFromKST(0);
-  const all = [];
-  const meta = { lastStatus: null, lastMessage: '', httpStatus: null, dateRange: { bgnDe, endDe } };
-  // 최대 5페이지(500건) 까지만 조회 — 대량보유보고는 하루 평균 ~30건이라 충분.
-  for (let page = 1; page <= 5; page++) {
+  // partial: 일부 페이지를 못 읽었거나 상한에서 잘렸다 → 하루 캐시하지 않는다.
+  const meta = { lastStatus: null, lastMessage: '', httpStatus: null, dateRange: { bgnDe, endDe }, partial: false, truncated: false };
+  const readPage = async (page) => {
     const r = await httpsGet(dartListUrl({ bgnDe, endDe, pageNo: page }), { timeoutMs: 8000 });
     meta.httpStatus = r.status;
     if (!r.ok) {
       logLine('warn', 'dart.list.http', { page, status: r.status, err: r.error || null });
       meta.lastMessage = `HTTP ${r.status}`;
-      break;
+      meta.partial = true;
+      return null;
     }
     try {
       const j = JSON.parse(r.body);
@@ -2913,38 +2927,45 @@ async function fetchDartList(daysBack) {
       meta.lastMessage = j.message || dartStatusMessage(meta.lastStatus);
       if (j.status && j.status !== '000') {
         logLine('warn', 'dart.list.status', { page, status: j.status, message: j.message || '' });
-        break; // 013 / 020 / 021 / 010 등 모두 중단
+        if (j.status !== '013') meta.partial = true;   // 013 = 조회 결과 없음
+        return null;
       }
-      const list = Array.isArray(j.list) ? j.list : [];
-      all.push(...list);
-      if (list.length < 100) break; // 마지막 페이지
+      return { list: Array.isArray(j.list) ? j.list : [], totalPage: Number(j.total_page) || 1 };
     } catch (e) {
       logLine('warn', 'dart.list.parse', { page, err: String(e) });
       meta.lastMessage = '응답 파싱 실패';
-      break;
+      meta.partial = true;
+      return null;
     }
-  }
-  return { list: all, meta };
+  };
+  const first = await readPage(1);
+  if (!first) return { list: [], meta };
+  const lastPage = Math.min(first.totalPage, DART_LIST_MAX_PAGES);
+  if (first.totalPage > lastPage) meta.truncated = true;
+  const rest = await mapLimit(Array.from({ length: lastPage - 1 }, (_, i) => i + 2), 5,
+    // 한도 초과(020)처럼 한 번 막히면 남은 페이지도 막히므로 더 부르지 않는다.
+    async (page) => (meta.partial ? null : readPage(page)));
+  return { list: [first, ...rest].flatMap(p => (p ? p.list : [])), meta };
 }
 
+// 실패는 null, 보고가 없으면 [].
 async function fetchDartMajorStockByCorp(corpCode) {
   const r = await httpsGet(dartMajorStockUrl(corpCode), { timeoutMs: 8000 });
   if (!r.ok) {
     logLine('warn', 'dart.major.http', { corpCode, status: r.status });
-    return [];
+    return null;
   }
   try {
     const j = JSON.parse(r.body);
     if (j.status && j.status !== '000') {
-      if (j.status !== '013') {
-        logLine('warn', 'dart.major.status', { corpCode, status: j.status });
-      }
-      return [];
+      if (j.status === '013') return [];
+      logLine('warn', 'dart.major.status', { corpCode, status: j.status });
+      return null;
     }
     return Array.isArray(j.list) ? j.list : [];
   } catch (e) {
     logLine('warn', 'dart.major.parse', { corpCode, err: String(e) });
-    return [];
+    return null;
   }
 }
 
@@ -2968,14 +2989,14 @@ async function fetchPensionFlows(daysBack) {
     return { ok: true, rows: [], totalReports: list.length, daysBack, dartMeta };
   }
   // 같은 발행회사(corp_code) 의 majorstock 응답을 한 번씩만 받아 캐시(이번 호출 한정).
-  const corpCache = new Map();
+  const corpCodes = [...new Set(pensionReports.map(r => r.corp_code).filter(Boolean))];
+  const corpLists = await mapLimit(corpCodes, 5, fetchDartMajorStockByCorp);
+  if (corpLists.some(l => !l)) dartMeta.partial = true;
+  const corpCache = new Map(corpCodes.map((c, i) => [c, corpLists[i] || []]));
   const rows = [];
   for (const r of pensionReports) {
     const corpCode = r.corp_code;
     if (!corpCode) continue;
-    if (!corpCache.has(corpCode)) {
-      corpCache.set(corpCode, await fetchDartMajorStockByCorp(corpCode));
-    }
     const majorList = corpCache.get(corpCode);
     // rcept_no 매칭으로 정확한 한 보고를 찾기.
     const match = majorList.find(m => m.rcept_no === r.rcept_no)
@@ -3207,8 +3228,11 @@ async function handlePensionFlows(req, res) {
 
   const cacheKey = `__pension:${daysBack}:${sourceParam}`;
   const { entry, stale } = getStockCacheEntry(cacheKey, STOCK_TAB_TTL_PENSION);
-  if (entry && !stale) {
-    return reply(res, 200, { ok: true, ...entry.payload, cached: true }, entry.payload.rows.length ? STOCK_TAB_TTL_PENSION : 0);
+  // 일부가 빠진 결과는 10분만 쓴다. 아예 안 담으면 한도 초과 때 요청마다 DART 를 다시 두드린다.
+  const isPartial = (p) => !!(p.dartMeta && p.dartMeta.partial);
+  if (entry && !stale && !(isPartial(entry.payload) && Date.now() - entry._ts > 10 * 60_000)) {
+    return reply(res, 200, { ok: true, ...entry.payload, cached: true },
+      entry.payload.rows.length && !isPartial(entry.payload) ? STOCK_TAB_TTL_PENSION : 0);
   }
 
   let payload = null;
@@ -3290,7 +3314,7 @@ async function handlePensionFlows(req, res) {
 
   writeStockCacheKey(cacheKey, payload);
   logLine('info', 'pension.ok', { source: usedSource, count: payload.rows.length });
-  reply(res, 200, { ok: true, ...payload }, payload.rows.length ? STOCK_TAB_TTL_PENSION : 0);
+  reply(res, 200, { ok: true, ...payload }, payload.rows.length && !isPartial(payload) ? STOCK_TAB_TTL_PENSION : 0);
 }
 
 // ============================================================================
@@ -3310,14 +3334,14 @@ const USDKRW_FX_TTL = 60_000;
 // USDKRW 환율 — autoPoll 또는 /api/quotes 가 캐시에 채워둔 값을 우선.
 // 60초 이내면 그대로 쓰고, 오래됐으면 KRW=X 만 즉시 fetch.
 async function getUsdKrwRate() {
-  const cache = readJSON(QUOTE_CACHE_FILE, { updatedAt: '', quotes: {} });
-  const entry = cache.quotes['USDKRW'];
+  const entry = readJSON(QUOTE_CACHE_FILE, { updatedAt: '', quotes: {} }).quotes['USDKRW'];
   const fresh = entry && entry.ts && (Date.now() - new Date(entry.ts).getTime() < USDKRW_FX_TTL);
   if (fresh && Number.isFinite(Number(entry.rate))) return Number(entry.rate);
   try {
     const yh = await fetchYahoo(['KRW=X']);
     const v = yh['KRW=X'];
     if (v && Number.isFinite(Number(v.price))) {
+      const cache = readJSON(QUOTE_CACHE_FILE, { updatedAt: '', quotes: {} });   // 기다리는 동안 저장된 것을 지키려고 쓰기 직전에 읽는다
       cache.quotes['USDKRW'] = {
         rate: v.price,
         previousClose: v.previousClose,
@@ -5483,13 +5507,14 @@ async function handleCron(req, res, urlPath) {
 //    부르지 않지만 **스케줄러는 그것과 무관하게 시계만 본다** — KST 09:30~09:34 /
 //    18:00~18:04 에 `npm test` 를 돌리면 공개 채널로 진짜 뉴스가 나갔다.
 //    (라운드 25 실발송 사고와 같은 문. 2026-09-12 점검에서 발견)
-const NEWS_PUSH_SCHEDULER_ON = NEWS_PUSH_ENABLED && process.env.NODE_ENV !== 'test';
+// 서버리스에서도 띄우지 않는다 — 응답 뒤 함수가 얼면 slot 만 차지하고 발송을 못 끝낸다(거기선 vercel.json crons 가 보낸다).
+const NEWS_PUSH_SCHEDULER_ON = NEWS_PUSH_ENABLED && BACKGROUND_JOBS_ON && process.env.NODE_ENV !== 'test';
 
 if (NEWS_PUSH_SCHEDULER_ON) {
   setInterval(newsPushTick, 60_000);
   logLine('info', 'newspush.enabled', { slotsKst: NEWS_PUSH_SLOTS_KST, count: NEWS_PUSH_COUNT });
 } else if (NEWS_PUSH_ENABLED) {
-  logLine('info', 'newspush.scheduler-off', { reason: 'NODE_ENV=test' });
+  logLine('info', 'newspush.scheduler-off', { reason: process.env.NODE_ENV === 'test' ? 'NODE_ENV=test' : 'no-background-jobs' });
 } else {
   logLine('info', 'newspush.disabled', {
     reason: !NEWS_BOT_TOKEN ? 'no-token' : 'no-chat-id',
@@ -5713,8 +5738,10 @@ async function loadNotices() {
   if (upstashEnabled()) {
     const raw = await upstashCmd(['GET', NOTICES_KEY]);
     if (!raw) return [];
-    try { const arr = JSON.parse(raw); return Array.isArray(arr) ? arr : []; }
-    catch { return []; }
+    // 손상된 값을 []로 돌려주면 다음 작성이 원본을 덮어쓴다 — 던져서 502 로 끝낸다.
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) throw new Error('notices: not an array');
+    return arr;
   }
   const arr = readJSON(NOTICES_FILE, []);
   return Array.isArray(arr) ? arr : [];
@@ -5808,8 +5835,7 @@ async function handleNotices(req, res) {
 // ---------- /api/sync/* 핸들러 ----------
 
 async function handleSyncStatus(req, res) {
-  // 서버리스는 부팅 시 bootTelegram 을 돌리지 않으므로 처음 물어볼 때 봇 이름을 채운다.
-  if (SYNC_ENABLED && !TELEGRAM_BOT_USERNAME) { try { await bootTelegram(); } catch {} }
+  // 앱을 열 때마다 불리므로 텔레그램을 기다리지 않는다. 봇 이름은 페어링을 시작할 때 채운다(handleSyncInit).
   return reply(res, 200, {
     ok: true,
     enabled: SYNC_ENABLED,

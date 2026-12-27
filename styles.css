@@ -2017,10 +2017,12 @@ main {
   padding: 20px 22px;
   margin-bottom: 14px;
 }
-.chart-wrap canvas {
+#chart-total, #chart-stack {
   width: 100% !important;
   height: 240px !important;
 }
+/* 종목 차트 모달은 여백 2px 기준으로 그린다 */
+.chart-modal-card .chart-wrap { padding: 2px; }
 
 /* 내 자본 요약 + 1일/1달 단위 전환 */
 .cap-summary {
