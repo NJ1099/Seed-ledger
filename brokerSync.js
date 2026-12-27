@@ -14,7 +14,8 @@
 //
 // 반환되는 accounts 는 server.js / 프런트 store 가 기대하는 구조와 동일:
 //   { id, type:'brokerage', label, institution, accountKind, currency,
-//     manualUpdatedAt, source, dedupeKey, holdings:[{assetType,ticker,label,quantity,avgCost,currency}], cashKRW? }
+//     manualUpdatedAt, source, dedupeKey, holdings:[{assetType,ticker,label,quantity,avgCost,currency}], cashKRW?,
+//     failed?: ('stock_kr'|'stock_us'|'cash')[] }  ← 이번에 조회하지 못한 구분. 프런트는 그 구분의 기존 값을 지우지 않는다.
 
 const https = require('https');
 const crypto = require('crypto');
@@ -171,11 +172,14 @@ async function syncToss(appKey, appSecret) {
   for (const a of list) {
     const seq = a.accountSeq;
     const accountNo = a.accountNo || String(seq);
+    const failed = [];
     let items = [];
     try {
       const ov = await tossGet('/api/v1/holdings', token, seq);
-      items = (ov && Array.isArray(ov.items)) ? ov.items : [];
+      if (!ov || !Array.isArray(ov.items)) throw new Error('응답 형식이 다릅니다');
+      items = ov.items;
     } catch (e) {
+      failed.push('stock_kr', 'stock_us');
       warnings.push(`계좌 ${accountNo} 보유주식 조회 실패: ${e.message}`);
     }
     const holdings = items.map((it) => {
@@ -208,10 +212,13 @@ async function syncToss(appKey, appSecret) {
     try {
       const bp = await tossGet('/api/v1/buying-power', token, seq);
       const cash = pickCashKRW(bp);
-      if (cash != null && cash > 0) acc.cashKRW = cash;
+      if (cash == null) throw new Error('응답 형식이 다릅니다');
+      if (cash > 0) acc.cashKRW = cash;
     } catch (e) {
+      failed.push('cash');
       warnings.push(`계좌 ${accountNo} 예수금 조회 실패: ${e.message}`);
     }
+    if (failed.length) acc.failed = failed;
     accounts.push(acc);
   }
   return { accounts, warnings, meta: { accounts: accounts.length, holdings: totalHoldings } };
@@ -285,7 +292,7 @@ async function kisDomesticBalance(token, appKey, appSecret, env, cano, prdt) {
     headers: kisHeaders(token, appKey, appSecret, trId),
   });
   const j = jsonOrNull(r.text) || {};
-  if (r.status !== 200 || (j.rt_cd && j.rt_cd !== '0')) {
+  if (r.status !== 200 || j.rt_cd !== '0') {
     throw new Error((j.msg1 || j.msg_cd || `HTTP ${r.status}`).toString().trim());
   }
   const out1 = Array.isArray(j.output1) ? j.output1 : [];
@@ -318,7 +325,7 @@ async function kisOverseasBalance(token, appKey, appSecret, env, cano, prdt) {
       headers: kisHeaders(token, appKey, appSecret, trId),
     });
     const j = jsonOrNull(r.text) || {};
-    if (r.status !== 200 || (j.rt_cd && j.rt_cd !== '0')) {
+    if (r.status !== 200 || j.rt_cd !== '0') {
       warnings.push(`해외(${excg}) 조회 실패: ${(j.msg1 || j.msg_cd || `HTTP ${r.status}`).toString().trim()}`);
       continue;
     }
@@ -352,11 +359,13 @@ async function syncKis(appKey, appSecret, accountNo, env) {
 
   let dom = { holdings: [], cashKRW: 0 };
   let ovs = { holdings: [], warnings: [] };
+  const failed = [];
   try { dom = await kisDomesticBalance(token, appKey, appSecret, env, cano, prdt); }
-  catch (e) { warnings.push(`국내주식 조회 실패: ${e.message}`); }
+  catch (e) { warnings.push(`국내주식 조회 실패: ${e.message}`); failed.push('stock_kr', 'cash'); }
   try { ovs = await kisOverseasBalance(token, appKey, appSecret, env, cano, prdt); }
-  catch (e) { warnings.push(`해외주식 조회 실패: ${e.message}`); }
-  if (ovs.warnings && ovs.warnings.length) warnings.push(...ovs.warnings);
+  catch (e) { ovs.warnings.push(`해외주식 조회 실패: ${e.message}`); }
+  if (ovs.warnings.length) { warnings.push(...ovs.warnings); failed.push('stock_us'); }
+  if (failed.length === 3) throw new Error(warnings.join(' / '));   // 아무것도 못 받았으면 동기화 실패다
 
   const holdings = [...dom.holdings, ...ovs.holdings];
   const demo = env === 'demo';
@@ -373,6 +382,7 @@ async function syncKis(appKey, appSecret, accountNo, env) {
     holdings,
   };
   if (dom.cashKRW > 0) acc.cashKRW = dom.cashKRW;
+  if (failed.length) acc.failed = failed;
   return { accounts: [acc], warnings, meta: { holdings: holdings.length, cashKRW: dom.cashKRW } };
 }
 

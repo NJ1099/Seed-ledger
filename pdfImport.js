@@ -38,6 +38,7 @@ const TOSS_US_NAME_TO_TICKER = {
   '존슨앤드존슨': 'JNJ',
 };
 // ETF/ETN 은 긴 한국어 이름 → 티커 매핑 (부분 일치로 찾음).
+// 레버리지·인버스 상품이 원본 지수 ETF 로 잡히면 수량에 엉뚱한 시세가 곱해진다 — 애매하면 안 맞는 쪽이 낫다.
 const TOSS_US_ETF_PATTERNS = [
   { pat: /프로셰어즈.*비트코인.*선물/i, ticker: 'BITO' },
   { pat: /JP모건.*나스닥.*프리미엄.*인컴/i, ticker: 'JEPQ' },
@@ -50,10 +51,10 @@ const TOSS_US_ETF_PATTERNS = [
   { pat: /아크.*이노베이션/i, ticker: 'ARKK' },
   { pat: /마이크로섹터.*금광.*3배/i, ticker: 'GDXU' },
   { pat: /SPDR.*S&?P.*500/i, ticker: 'SPY' },
-  { pat: /인베스코.*나스닥.*100|QQQ/i, ticker: 'QQQ' },
+  { pat: /^(?!.*(울트라|숏|인버스|레버리지|\d배)).*((인베스코|invesco).*(나스닥.*100|QQQ)|^QQQ)(?![A-Z])/i, ticker: 'QQQ' },
   { pat: /뱅가드.*토탈.*스톡/i, ticker: 'VTI' },
   { pat: /뱅가드.*S&?P.*500/i, ticker: 'VOO' },
-  { pat: /프로셰어즈.*울트라.*S&?P/i, ticker: 'SSO' },
+  { pat: /프로셰어즈.*울트라(?!\s*프로)(?!.*숏).*S&?P/i, ticker: 'SSO' },
   { pat: /디렉시온.*반도체.*3배/i, ticker: 'SOXL' },
   { pat: /iShares.*20\+.*국채|TLT/i, ticker: 'TLT' },
   { pat: /라운드힐.*메모리/i, ticker: 'RMEM' },
@@ -407,4 +408,4 @@ async function parsePdfBuffer(buffer, password) {
   return { ok: false, error: `알 수 없는 포맷: ${format}` };
 }
 
-module.exports = { parsePdfBuffer };
+module.exports = { parsePdfBuffer, _test: { resolveUsTicker } };
