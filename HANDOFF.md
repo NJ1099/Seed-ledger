@@ -155,7 +155,7 @@ boolean 만). 로컬 셸에 없다고 프로덕션에도 없는 게 아니다 �
 | ✅ | `DATA_GO_KR_SERVICE_KEY` | 기금 포트폴리오(`/api/nps-portfolio`) | 해당 패널 비활성 |
 | ⚠️ | `KRX_ID`/`KRX_PW` | KRX 세션(`/api/krx-*`) | **키는 있는데 로그인 실패 중** — 위 ② |
 | 🔴 | `NEWS_CRON_SECRET` | `daily-news.yml` 인증(`CRON_SECRET` 으로 전달) | **검사가 통째로 사라진다(fail-open)** — 위 ① |
-| ❓ | `NAVER_CLIENT_ID`/`_SECRET` | 뉴스 원문(OpenAPI) | 폴백 체인(stock.naver → m.stock → finance.naver → Google News RSS) — 위 ③ |
+| ❓ | `NAVER_CLIENT_ID`/`_SECRET` | 뉴스 원문(OpenAPI) | Google News RSS (네이버의 공개 뉴스 주소는 2026-12 에 모두 404) — 위 ③ |
 | — | `TELEGRAM_NEWS_BOT_TOKEN`·`TELEGRAM_NEWS_CHAT_ID` | 일일 뉴스 발송 | 발송 안 됨(발송은 동작 중이라 설정된 것으로 보인다) |
 | — | `PUBLIC_SITE_URL` | 뉴스 메시지 하단 사이트 링크 | 기본값 `https://seed-ledger.onrender.com` |
 

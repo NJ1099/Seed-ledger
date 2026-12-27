@@ -369,7 +369,7 @@ function httpsPostJson(url, body, { timeoutMs = 8000, headers = {} } = {}) {
   });
 }
 
-// 원본 바이트로 받아 charset 자동 디코딩 (네이버 finance.naver.com 같은 EUC-KR 페이지용).
+// 원본 바이트로 받아 charset 자동 디코딩 (EUC-KR 페이지도 읽는다).
 // Node 18+ 의 TextDecoder 가 'euc-kr' 라벨을 지원 (ICU full data 빌드).
 // 응답을 디코딩 없이 Buffer 그대로 돌려준다. ZIP 같은 바이너리용 —
 // httpsGetBuffer 는 이름과 달리 문자열로 디코딩하므로 바이너리에는 쓸 수 없다.
@@ -1759,50 +1759,11 @@ async function fetchExchangeMovers(exchange, direction) {
   return [];
 }
 
-async function fetchNaverHtmlMovers(direction) {
-  // 마지막 안전망 — EUC-KR HTML 페이지를 디코딩해서 스크래핑.
-  // 국내 시장만 지원 (finance.naver.com 은 한국 시장 전용).
-  const url = direction === 'up'
-    ? 'https://finance.naver.com/sise/sise_rise.naver'
-    : 'https://finance.naver.com/sise/sise_fall.naver';
-  const r = await httpsGetBuffer(url, { headers: { 'Referer': 'https://finance.naver.com/' } });
-  if (!r.ok) return [];
-  try {
-    const html = r.body;
-    const rows = [];
-    const rowRe = /<a href="\/item\/main\.naver\?code=(\d{6})"[^>]*class="tltle"[^>]*>([^<]+)<\/a>([\s\S]*?)<\/tr>/g;
-    let m;
-    while ((m = rowRe.exec(html)) && rows.length < 10) {
-      const code = m[1];
-      const name = m[2].trim();
-      const tail = m[3];
-      const nums = [...tail.matchAll(/<td class="number"[^>]*>([\s\S]*?)<\/td>/g)]
-        .map(x => x[1].replace(/<[^>]+>/g, '').replace(/[,\s%]/g, '').trim());
-      const price = parseFloat(nums[0]) || null;
-      let change = parseFloat(nums[1]) || null;
-      let changePct = parseFloat(nums[2]) || null;
-      const volume = parseFloat(nums[3]) || null;
-      if (direction === 'down' && changePct != null && changePct > 0) changePct = -changePct;
-      if (direction === 'down' && change != null && change > 0) change = -change;
-      rows.push({ code, name, market: 'KOSPI', price, change, changePct, volume });
-    }
-    return rows;
-  } catch (e) {
-    logLine('warn', 'movers.parse.html', { direction, err: String(e) });
-    return [];
-  }
-}
-
 async function fetchMoversForMarket(market, direction) {
   const exchanges = MARKET_EXCHANGES[market] || [];
   // 거래소별 동시 호출 → 결과 병합 → changePct 기준 정렬 → Top 5.
   const results = await Promise.all(exchanges.map(ex => fetchExchangeMovers(ex, direction)));
   const merged = results.flat().filter(x => x.changePct != null);   // 등락률이 없으면 순위를 매길 수 없다
-  if (merged.length === 0 && market === 'kr') {
-    // 정식 API 가 모두 실패하면 EUC-KR HTML 디코딩으로 폴백 (국내만).
-    const html = await fetchNaverHtmlMovers(direction);
-    if (html.length) return html.slice(0, 5);
-  }
   // 정렬: 상승은 changePct 내림차순, 하락은 오름차순.
   merged.sort((a, b) => (direction === 'up' ? b.changePct - a.changePct : a.changePct - b.changePct));
   return merged.slice(0, 5);
@@ -2416,28 +2377,6 @@ function stripTags(s) {
   return String(s || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
 }
 
-function normalizeNewsItem(it) {
-  if (!it) return null;
-  const officeId = it.officeId || it.pressId || it.media || '';
-  const articleId = it.articleId || it.aid || it.id || '';
-  let url = it.linkUrl || it.url || it.officeUrl || '';
-  if (!url && officeId && articleId) {
-    url = `https://n.news.naver.com/mnews/article/${officeId}/${articleId}`;
-  }
-  // 상대 URL 보정
-  if (url && url.startsWith('/')) url = `https://stock.naver.com${url}`;
-  const title = stripTags(it.title || it.subject || it.headline);
-  if (!title || !url) return null;
-  return {
-    title,
-    summary: stripTags(it.body || it.summary || it.content || it.subContent || '').slice(0, 200),
-    source: stripTags(it.officeName || it.press || it.source || ''),
-    url,
-    publishedAt: it.datetime || it.publishedAt || it.serviceDate || it.regDateTime || it.regTime || '',
-    image: it.imageUrl || it.thumbnailUrl || it.thumb || null,
-  };
-}
-
 // 네이버 OpenAPI 뉴스 검색 — NAVER_CLIENT_ID/SECRET 가 있을 때만 동작.
 // 일일 25,000 요청 무료. query 기반 검색이라 종목/키워드별 뉴스 제공 가능.
 // 응답 포맷: { items: [{ title, link, originallink, description, pubDate }] }
@@ -2596,86 +2535,8 @@ async function fetchStockNews(limit, query) {
     return sortNewsByPublishedDesc(Array.isArray(out) ? out : []);
   }
 
-  // 키 미설정 시에만 폴백 체인 활성화.
-  // 1차: api.stock.naver.com — stock.naver.com/news 페이지가 사용하는 정식 API.
-  const candidates = [
-    `https://api.stock.naver.com/news/main?pageSize=${limit}&page=1`,
-    `https://api.stock.naver.com/news/homeNews?pageSize=${limit}&page=1`,
-    `https://api.stock.naver.com/news?pageSize=${limit}&page=1`,
-  ];
-  for (const url of candidates) {
-    const r = await httpsGet(url, { headers: { 'Referer': 'https://stock.naver.com/' }, timeoutMs: 8000 });
-    if (!r.ok) {
-      logLine('warn', 'news.http.stock', { url, status: r.status, err: r.error || null });
-      continue;
-    }
-    try {
-      const j = JSON.parse(r.body);
-      const items = j?.newsList || j?.items || j?.result?.list || j?.news || j?.list || [];
-      if (Array.isArray(items) && items.length) {
-        const out = items.slice(0, limit).map(normalizeNewsItem).filter(Boolean);
-        if (out.length) return sortNewsByPublishedDesc(out);
-      }
-    } catch (e) {
-      logLine('warn', 'news.parse.stock', { url, err: String(e) });
-    }
-  }
-
-  // 2차: m.stock.naver.com 모바일 뉴스 API
-  const mUrl = `https://m.stock.naver.com/api/news/news/category/HOME?pageSize=${limit}`;
-  const r2 = await httpsGet(mUrl, { headers: { 'Referer': 'https://m.stock.naver.com/' }, timeoutMs: 8000 });
-  if (r2.ok) {
-    try {
-      const j = JSON.parse(r2.body);
-      const items = j?.items || j?.newsList || j?.result || j?.news || [];
-      if (Array.isArray(items) && items.length) {
-        const out = items.slice(0, limit).map(normalizeNewsItem).filter(Boolean);
-        if (out.length) return sortNewsByPublishedDesc(out);
-      }
-    } catch (e) {
-      logLine('warn', 'news.parse.m', { err: String(e) });
-    }
-  }
-
-  // 3차: EUC-KR HTML 폴백 (finance.naver.com)
-  const r3 = await httpsGetBuffer('https://finance.naver.com/news/mainnews.naver', {
-    headers: { 'Referer': 'https://finance.naver.com/' }, timeoutMs: 8000,
-  });
-  if (r3.ok) {
-    try {
-      const html = r3.body;
-      const items = [];
-      const itemRe = /<dt class="articleSubject">\s*<a href="([^"]+)"[^>]*>([^<]+)<\/a>[\s\S]*?<dd class="articleSummary">([\s\S]*?)<\/dd>/g;
-      let m;
-      while ((m = itemRe.exec(html)) && items.length < limit) {
-        let url = m[1].trim();
-        if (url.startsWith('/')) url = `https://finance.naver.com${url}`;
-        const title = stripTags(m[2]);
-        const inner = m[3];
-        const wdateMatch = inner.match(/<span class="wdate">([^<]+)<\/span>/);
-        const pressMatch = inner.match(/<span class="press">([^<]+)<\/span>/);
-        const summary = stripTags(inner).slice(0, 200);
-        items.push({
-          title,
-          summary,
-          source: pressMatch ? stripTags(pressMatch[1]) : '네이버 금융',
-          url,
-          publishedAt: wdateMatch ? stripTags(wdateMatch[1]) : '',
-          image: null,
-        });
-      }
-      if (items.length) return sortNewsByPublishedDesc(items);
-    } catch (e) {
-      logLine('warn', 'news.parse.html', { err: String(e) });
-    }
-  }
-
-  // 4차 (최종): Google News RSS — 키 불필요, 매우 안정적인 폴백.
-  // 1-3차가 모두 빈 응답이거나 차단되는 환경(Render 등)에서도 동작.
-  const gout = await fetchGoogleNewsRss(query, limit);
-  if (gout && gout.length) return sortNewsByPublishedDesc(gout);
-
-  return [];
+  // 키가 없으면 Google News RSS. (네이버의 공개 뉴스 주소는 2026-12 확인 때 모두 404 였다)
+  return sortNewsByPublishedDesc(await fetchGoogleNewsRss(query, limit));
 }
 
 // ---------- 주식 하위 메뉴 (주도주 · 주도섹터 · 시장종합 · 증시지도 · 수급 · 뉴스) ----------
@@ -2683,7 +2544,6 @@ async function fetchStockNews(limit, query) {
 const { createMarketService, mapLimit } = require('./marketData');
 const marketService = createMarketService({
   httpsGet,
-  httpsGetBuffer,
   fetchYahoo,
   getYahooSession,
   logLine,
@@ -2691,16 +2551,14 @@ const marketService = createMarketService({
   awaitRefresh: IS_SERVERLESS,
   // 국장/미장 뉴스를 나눠 보여야 하므로 검색어가 반영되는 경로를 먼저 쓴다.
   //   네이버 검색 API 키가 있으면 그것(fetchStockNews 가 키 있을 때 검색어를 쓴다),
-  //   없으면 Google 뉴스 RSS 검색 → 그래도 비면 네이버 금융 주요뉴스.
+  //   없거나 비면 Google 뉴스 RSS 검색.
   fetchNews: async (query, limit) => {
     const hasKey = !!(process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET);
     if (hasKey) {
       const out = await fetchStockNews(limit, query);
       if (out.length) return out;
     }
-    const g = await fetchGoogleNewsRss(query, limit);
-    if (g && g.length) return sortNewsByPublishedDesc(g);
-    return hasKey ? [] : fetchStockNews(limit, query);   // 키가 있으면 방금 실패한 것과 같은 요청이다
+    return sortNewsByPublishedDesc(await fetchGoogleNewsRss(query, limit));
   },
 });
 

@@ -40,6 +40,9 @@ require('node:https').request = (opts, onRes) => {
 };
 
 const { requestHandler } = require('../server.js');
+// server.js 가 .env 를 읽으므로 로드한 뒤에 지운다. 키가 있으면 뉴스가 다른 경로로 간다.
+delete process.env.NAVER_CLIENT_ID;
+delete process.env.NAVER_CLIENT_SECRET;
 const CACHE_FILE = path.join(TMP, 'seed-data', 'quote-cache.json');
 const NPS_KEY = '__nps:uddi:365e3f72-e17e-4b10-a6ef-db2587ac3ee0:1:100';
 const ROW = [{ code: '005930' }];
