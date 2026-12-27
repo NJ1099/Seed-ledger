@@ -1,33 +1,20 @@
 // 주식 하위 메뉴(주도주 · 주도섹터 · 시장종합 · 증시지도 · 수급 · 뉴스) 공개 시세 모듈.
 //
-//   국장: 네이버 금융 업종 페이지(sise_group / sise_group_detail, EUC-KR HTML)를 한 번에 긁어
+//   국장: 네이버 모바일 업종 API(m.stock.naver.com/api/stocks/industry)를 한 번에 읽어
 //         주도주(거래대금 상위) · 주도섹터 · 증시지도(업종별 묶음)를 같은 데이터로 만든다.
-//         시가총액은 m.stock.naver.com marketValue API, 수급은 외국인·기관 순매수 상위 페이지.
+//         시가총액은 같은 호스트의 marketValue API, 수급은 stock.naver.com 투자자별 매매 API.
+//         (finance.naver.com/sise/* HTML 은 2026-12 에 없어졌다)
 //   미장: 야후 파이낸스 (v7 quote → 실패 시 v8 chart 메타), 섹터는 SPDR 섹터 ETF 11개.
 //   지수/환율: 야후 (^KS11, ^KQ11, KRW=X, ^GSPC, ^IXIC, ^DJI). 차트는 기존 /api/history.
 //
 // 🔴 개인 데이터는 다루지 않는다. 모든 응답은 누구에게나 같은 공개 시세다.
-// 🔴 파서는 순수 함수로 분리해 tests/market-data.test.js 에서 고정 HTML/JSON 으로 검사한다.
+// 🔴 파서는 순수 함수로 분리해 tests/market-data.test.mjs 에서 고정 JSON 으로 검사한다.
 //    네이버·야후 화면 구조가 바뀌면 여기 파서만 고치면 된다.
 'use strict';
 
 // ---------------------------------------------------------------------------
 // 공통 유틸
 // ---------------------------------------------------------------------------
-function stripTags(s) {
-  return String(s || '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function num(v) {
   if (v == null) return null;
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
@@ -35,27 +22,6 @@ function num(v) {
   if (!s || s === '-' || s === '.') return null;
   const n = Number(s);
   return Number.isFinite(n) ? n : null;
-}
-
-// "+3.45%" / "-1.20 %" / "3.45" → 부호 있는 숫자
-function pct(v) {
-  const s = String(v || '').replace(/\s/g, '');
-  const n = num(s);
-  if (n == null) return null;
-  if (/^-/.test(s) || /하락/.test(String(v))) return -Math.abs(n);
-  return n;
-}
-
-function tdNumbers(rowHtml) {
-  const out = [];
-  const re = /<td[^>]*class="[^"]*number[^"]*"[^>]*>([\s\S]*?)<\/td>/gi;
-  let m;
-  while ((m = re.exec(rowHtml))) out.push({ text: stripTags(m[1]), html: m[1] });
-  return out;
-}
-
-function splitRows(html) {
-  return String(html || '').split(/<tr[\s>]/i).slice(1).map(r => r.split(/<\/tr>/i)[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -91,96 +57,43 @@ function marketStatus(now = new Date()) {
 // ---------------------------------------------------------------------------
 // 네이버 업종 (국장)
 // ---------------------------------------------------------------------------
-// finance.naver.com/sise/sise_group.naver?type=upjong
-//   행: 업종명 링크(no=N) | 전일대비(%) | 전체 | 상승 | 보합 | 하락 | 그래프
-function parseUpjongList(html) {
-  const out = [];
-  for (const row of splitRows(html)) {
-    const link = row.match(/sise_group_detail\.na(?:ver|hn)\?type=upjong&(?:amp;)?no=(\d+)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!link) continue;
-    const nums = tdNumbers(row);
-    if (!nums.length) continue;
-    out.push({
-      no: link[1],
-      name: stripTags(link[2]),
-      changePct: pct(nums[0].text),
-      total: nums[1] ? num(nums[1].text) : null,
-      up: nums[2] ? num(nums[2].text) : null,
-      flat: nums[3] ? num(nums[3].text) : null,
-      down: nums[4] ? num(nums[4].text) : null,
-    });
-  }
-  return out;
+// m.stock.naver.com/api/stocks/industry — 업종 목록
+function parseIndustryList(json) {
+  return ((json && json.groups) || []).map((g) => ({
+    no: g.no, name: g.name, changePct: num(g.changeRate),
+    total: num(g.totalCount), up: num(g.riseCount), flat: num(g.steadyCount), down: num(g.fallCount),
+  })).filter((g) => g.no && g.name);
 }
 
-// finance.naver.com/sise/sise_group_detail.naver?type=upjong&no=N
-//   행: 종목명(code, 코스닥은 * 표시) | 현재가 | 전일비 | 등락률 | 매수호가 | 매도호가 | 거래량 | 거래대금(백만) | 전일거래량
-function parseUpjongDetail(html) {
-  const out = [];
-  for (const row of splitRows(html)) {
-    const link = row.match(/\/item\/main\.na(?:ver|hn)\?code=(\d{6})"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!link) continue;
-    const nums = tdNumbers(row);
-    if (nums.length < 7) continue;
-    const nameCell = (row.match(/<td[^>]*class="[^"]*name[^"]*"[^>]*>([\s\S]*?)<\/td>/i) || [, ''])[1];
-    const kosdaq = /\*/.test(stripTags(nameCell).replace(stripTags(link[2]), ''));
-    const changePct = pct(nums[2].text);
-    let change = num(nums[1].text);
-    if (change != null && (changePct < 0 || /하락|nv0?1|down/i.test(nums[1].html))) change = -Math.abs(change);
-    const valueMil = num(nums[6].text);
-    out.push({
-      code: link[1],
-      name: stripTags(link[2]).replace(/\*/g, '').trim(),
-      market: kosdaq ? 'KOSDAQ' : 'KOSPI',
-      price: num(nums[0].text),
-      change,
-      changePct,
-      volume: num(nums[5].text),
-      tradingValue: valueMil == null ? null : valueMil * 1e6,
-    });
-  }
-  return out;
-}
-
-// finance.naver.com/sise/sise_deal_rank_iframe.naver?sosok=01&investor_gubun=9000&type=buy
-//   외국인(9000)·기관(1000) 순매수/순매도 상위. 종목 링크 다음 숫자 칸: 수량, 금액(백만), (당일거래량)
-function parseDealRank(html) {
-  const out = [];
-  for (const row of splitRows(html)) {
-    const link = row.match(/code=(\d{6})[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!link) continue;
-    const nums = tdNumbers(row).map(n => num(n.text)).filter(n => n != null);
-    if (nums.length < 2) continue;
-    out.push({
-      code: link[1],
-      name: stripTags(link[2]),
-      quantity: nums[0],
-      amount: nums[1] * 1e6,
-    });
-  }
-  return out;
-}
-
-// m.stock.naver.com/api/stocks/marketValue/KOSPI — 시가총액(marketValue 는 백만원)
-function parseNaverMarketValue(json) {
-  const items = (json && (json.stocks || json.result || json.items || json.list)) || (Array.isArray(json) ? json : []);
-  if (!Array.isArray(items)) return [];
-  return items.map(it => {
-    const code = String(it.itemCode || it.code || it.reutersCode || '').slice(0, 6);
+// m.stock.naver.com/api/stocks/{industry/번호 | marketValue/KOSPI} — 종목 목록.
+//   단위: 거래대금 백만원, 시가총액 **억원**. 삼성전자 2026-12-24 실측: 2,153,681 = 2.15조, 10,751,306 = 1,075조.
+//   (종목 상세의 industryCompareInfo 는 같은 marketValue 가 백만원이다. server.js 참고)
+function parseNaverStocks(json) {
+  return ((json && json.stocks) || []).map((it) => {
+    const code = String(it.itemCode || '');
     if (!/^\d{6}$/.test(code)) return null;
-    const mv = num(it.marketValue);
-    let changePct = num(it.fluctuationsRatio);
-    const sign = String(it.compareToPreviousPrice && (it.compareToPreviousPrice.name || it.compareToPreviousPrice.code) || '');
-    if (changePct != null && /FALLING|LOWER_LIMIT|^5$|^4$/.test(sign)) changePct = -Math.abs(changePct);
+    const cap = num(it.marketValue), value = num(it.accumulatedTradingValue);
     return {
       code,
-      name: String(it.stockName || it.name || code),
+      name: String(it.stockName || code),
+      market: (it.stockExchangeType && it.stockExchangeType.name) || null,
       price: num(it.closePrice),
-      changePct,
-      marketCap: mv == null ? null : mv * 1e6,
-      tradingValue: num(it.accumulatedTradingValue) != null ? num(it.accumulatedTradingValue) * 1e6 : null,
+      change: num(it.compareToPreviousClosePrice),
+      changePct: num(it.fluctuationsRatio),
+      volume: num(it.accumulatedTradingVolume),
+      tradingValue: value == null ? null : value * 1e6,
+      marketCap: cap == null ? null : cap * 1e8,
     };
   }).filter(Boolean);
+}
+
+// stock.naver.com/api/domestic/market/trend/trendForeignOrg — 외국인·기관 순매매 상위(금액은 원).
+//   순매도는 음수로 오지만 화면 제목이 이미 '순매도'라 크기만 쓴다.
+function parseInvestorRank(list) {
+  return (list || []).map((x) => ({
+    code: String(x.itemcode || ''), name: x.itemname,
+    quantity: Math.abs(num(x.accTradeVolume)), amount: Math.abs(num(x.accTradeAmount)),
+  })).filter((x) => /^\d{6}$/.test(x.code) && x.name);
 }
 
 // 업종 목록 + 업종별 종목 → 주도주 / 주도섹터 / 업종 사전
@@ -418,10 +331,15 @@ async function mapLimit(items, limit, fn) {
 }
 
 function createMarketService(deps) {
-  const { httpsGet, httpsGetBuffer, fetchYahoo, getYahooSession, fetchNews, logLine = () => {}, browserUA, awaitRefresh = false } = deps;
+  const { httpsGet, fetchYahoo, getYahooSession, fetchNews, logLine = () => {}, browserUA, awaitRefresh = false } = deps;
   const cache = new Map();   // key → { at, data }
   const inflight = new Map();
-  const NAVER_HDR = { Referer: 'https://finance.naver.com/', 'User-Agent': browserUA || 'Mozilla/5.0' };
+  // 네이버 JSON 을 읽는다. 실패하면 null.
+  async function naverJson(url) {
+    const r = await httpsGet(url, { headers: { Referer: 'https://m.stock.naver.com/', 'User-Agent': browserUA || 'Mozilla/5.0' }, timeoutMs: 8000 });
+    if (!r.ok) { logLine('warn', 'market.naver.http', { url, status: r.status }); return null; }
+    try { return JSON.parse(r.body); } catch (e) { return null; }
+  }
 
   // 신선하면 그대로, 낡았으면 낡은 값을 주고 뒤에서 갱신(사용자는 기다리지 않는다).
   // 서버리스(awaitRefresh)는 응답 뒤 작업이 멈출 수 있어 갱신을 기다린다.
@@ -453,25 +371,28 @@ function createMarketService(deps) {
   // ---- 국장: 업종 전체 → 종목 ----
   const lastDetails = new Map();   // 업종 번호 → 마지막으로 읽은 종목. 한 업종만 실패했을 때 메운다
   async function loadKrUniverse() {
-    const list = await httpsGetBuffer('https://finance.naver.com/sise/sise_group.naver?type=upjong', { headers: NAVER_HDR, timeoutMs: 8000 });
-    if (!list.ok) return { ok: false, error: `naver upjong http ${list.status}` };
-    const sectors = parseUpjongList(list.body);
-    if (!sectors.length) return { ok: false, error: 'naver upjong parse empty' };
+    const INDUSTRY = 'https://m.stock.naver.com/api/stocks/industry';
+    const PAGE = 100;   // 네이버 상한 — 200 은 400 으로 거절한다
+    const sectors = parseIndustryList(await naverJson(`${INDUSTRY}?page=1&pageSize=${PAGE}`));
+    if (!sectors.length) return { ok: false, error: 'naver industry empty' };
     const details = {};
     const failed = [];
     await mapLimit(sectors, 6, async (s) => {
-      const read = () => httpsGetBuffer(`https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no=${s.no}`, { headers: NAVER_HDR, timeoutMs: 8000 });
-      let r = await read();
-      if (!r.ok) r = await read();
-      if (r.ok) lastDetails.set(s.no, parseUpjongDetail(r.body));
+      let stocks = [];
+      for (let page = 1; stocks && page <= Math.max(1, Math.ceil((s.total || 0) / PAGE)); page++) {
+        const url = `${INDUSTRY}/${s.no}?page=${page}&pageSize=${PAGE}`;
+        const j = (await naverJson(url)) || (await naverJson(url));
+        stocks = j && stocks.concat(parseNaverStocks(j));   // 한 쪽이라도 못 읽으면 업종 전체를 실패로 본다
+      }
+      if (stocks) lastDetails.set(s.no, stocks);
       else if (!lastDetails.has(s.no)) failed.push(s.no);
       details[s.no] = lastDetails.get(s.no) || [];
     });
     if (failed.length) logLine('warn', 'market.kr.partial', { failed: failed.length });
     const universe = buildKrUniverse(sectors, details);
-    if (!universe.stocks.length) return { ok: false, error: 'naver upjong detail empty' };
+    if (!universe.stocks.length) return { ok: false, error: 'naver industry detail empty' };
     logLine('info', 'market.kr.universe', { sectors: sectors.length, stocks: universe.stocks.length });
-    return { ok: true, universe, source: 'naver-upjong', partial: failed.length > 0 };
+    return { ok: true, universe, source: 'naver-industry', partial: failed.length > 0 };
   }
   const krUniverse = (force) => cached('kr-universe', 3 * 60 * 1000, loadKrUniverse, { force });
 
@@ -566,11 +487,8 @@ function createMarketService(deps) {
   async function krMarketCaps() {
     return cached('kr-mcap', 5 * 60 * 1000, async () => {
       const [kospi, kosdaq] = await Promise.all(['KOSPI', 'KOSDAQ'].map(async (ex) => {
-        const r = await httpsGet(`https://m.stock.naver.com/api/stocks/marketValue/${ex}?page=1&pageSize=${ex === 'KOSPI' ? 60 : 25}`, {
-          headers: { Referer: 'https://m.stock.naver.com/', 'User-Agent': browserUA }, timeoutMs: 8000,
-        });
-        if (!r.ok) return [];
-        try { return parseNaverMarketValue(JSON.parse(r.body)).map(x => ({ ...x, market: ex })); } catch (e) { return []; }
+        const j = await naverJson(`https://m.stock.naver.com/api/stocks/marketValue/${ex}?page=1&pageSize=${ex === 'KOSPI' ? 60 : 25}`);
+        return parseNaverStocks(j).map(x => ({ ...x, market: ex }));
       }));
       const items = kospi.concat(kosdaq);
       return items.length ? { ok: true, items } : { ok: false, error: 'naver marketValue empty' };
@@ -596,7 +514,7 @@ function createMarketService(deps) {
     const items = caps.items.map(x => ({ ...x, chart: { type: 'stock_kr', ticker: x.code } }));
     return {
       ok: true, groups: buildTreemapGroups(items, (it) => sectorOf.get(it.code)), sizeBy: 'marketCap',
-      source: 'naver-marketValue' + (sectorOf.size ? ' + upjong' : ''), stale: caps.stale,
+      source: 'naver-marketValue' + (sectorOf.size ? ' + industry' : ''), stale: caps.stale,
     };
   }
 
@@ -613,22 +531,26 @@ function createMarketService(deps) {
     }
     return cached('kr-flows', 5 * 60 * 1000, async () => {
       const defs = [
-        { key: 'foreign-buy',  label: '외국인 순매수', gubun: '9000', type: 'buy' },
-        { key: 'foreign-sell', label: '외국인 순매도', gubun: '9000', type: 'sell' },
-        { key: 'inst-buy',     label: '기관 순매수',   gubun: '1000', type: 'buy' },
-        { key: 'inst-sell',    label: '기관 순매도',   gubun: '1000', type: 'sell' },
+        { key: 'foreign', label: '외국인', type: 'FOREIGNER' },
+        { key: 'inst',    label: '기관',   type: 'ORGANIZATION' },
       ];
-      const groups = await mapLimit(defs, 4, async (d) => {
-        const lists = await Promise.all(['01', '02'].map(async (sosok) => {
-          const r = await httpsGetBuffer(`https://finance.naver.com/sise/sise_deal_rank_iframe.naver?sosok=${sosok}&investor_gubun=${d.gubun}&type=${d.type}`, { headers: NAVER_HDR, timeoutMs: 8000 });
-          return r.ok ? parseDealRank(r.body).map(x => ({ ...x, market: sosok === '01' ? 'KOSPI' : 'KOSDAQ' })) : [];
+      let failed = 0;
+      const groups = (await Promise.all(defs.map(async (d) => {
+        const parts = await Promise.all(['KOSPI', 'KOSDAQ'].map(async (market) => {
+          const j = await naverJson(`https://stock.naver.com/api/domestic/market/trend/trendForeignOrg?investorType=${d.type}&tradeType=KRX&marketType=${market}&startIdx=0&pageSize=10&periodType=DAY`);
+          if (!j || !j.sections) { failed++; return { buy: [], sell: [] }; }
+          const read = (list) => parseInvestorRank(list).map((x) => ({ ...x, market }));
+          return { buy: read(j.sections.buyRankList), sell: read(j.sections.sellRankList) };
         }));
-        const items = lists.flat().sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount)).slice(0, 10)
-          .map((x, i) => ({ rank: i + 1, ...x, chart: { type: 'stock_kr', ticker: x.code } }));
-        return { key: d.key, label: d.label, items };
-      });
-      const ok = groups.some(g => g && g.items.length);
-      return ok ? { ok: true, kind: 'investor', groups: groups.filter(Boolean), source: 'naver-deal-rank' } : { ok: false, error: 'naver deal rank empty' };
+        return [['buy', '순매수'], ['sell', '순매도']].map(([side, label]) => ({
+          key: `${d.key}-${side}`, label: `${d.label} ${label}`,
+          items: parts.flatMap((p) => p[side]).sort((a, b) => b.amount - a.amount).slice(0, 10)
+            .map((x, i) => ({ rank: i + 1, ...x, chart: { type: 'stock_kr', ticker: x.code } })),
+        }));
+      }))).flat();
+      return groups.some((g) => g.items.length)
+        ? { ok: true, kind: 'investor', groups, source: 'naver-investor-trend', partial: failed > 0 }
+        : { ok: false, error: 'naver investor trend empty' };
     }, { force });
   }
 
@@ -644,8 +566,8 @@ function createMarketService(deps) {
 }
 
 module.exports = {
-  stripTags, num, pct, marketStatus,
-  parseUpjongList, parseUpjongDetail, parseDealRank, parseNaverMarketValue,
+  num, marketStatus,
+  parseIndustryList, parseNaverStocks, parseInvestorRank,
   buildKrUniverse, krLeaders, krSectorsPayload, buildTreemapGroups, sortSectors,
   parseYahooQuotes, parseYahooScreener, parseYahooChartMeta, usLeaders, usSectorsPayload, usVolumeSurge,
   US_SECTORS, OVERVIEW, NEWS_QUERY,

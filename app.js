@@ -6945,10 +6945,10 @@ function fillMoverList(el, items, dir, note) {
 }
 
 // 검색 결과 / mover 클릭 시 이동할 네이버 증권 URL 생성.
-// 국내 종목: finance.naver.com/item/main.naver — 우선주·ETF 포함 거의 모든 종목 등록
-//          (stock.naver.com 의 도메스틱 페이지는 일부 종목에서 "없는 종목" 표시).
+// 국내 종목: finance.naver.com/item/main.naver — stock.naver.com 의 새 종목 페이지로 넘어간다.
 // 해외 NASDAQ: .O / NYSE: .K / AMEX: .A 접미사 (stock.naver.com).
-// 알 수 없으면 finance.naver.com 통합 검색으로.
+// 알 수 없으면 네이버 검색으로 (네이버 증권에는 검색어를 받는 페이지가 없다).
+const naverSearchUrl = (q) => `https://search.naver.com/search.naver?query=${encodeURIComponent(`${q} 주가`)}`;
 function buildNaverStockUrl(item) {
   if (!item) return 'https://finance.naver.com/';
   const code = String(item.code || '').trim();
@@ -6968,8 +6968,7 @@ function buildNaverStockUrl(item) {
     // 거래소 모르면 NASDAQ 우선 시도 (대부분 .O 로 redirect 됨)
     return `https://stock.naver.com/worldstock/stock/${code}.O/total`;
   }
-  // 알 수 없는 경우 — finance.naver.com 통합검색으로.
-  return `https://finance.naver.com/search/searchList.naver?query=${encodeURIComponent(name || code)}`;
+  return naverSearchUrl(name || code);
 }
 
 function setupMarketToggle() {
@@ -7899,7 +7898,7 @@ function buildNaverStockUrlFromCode(stockCode, corpName) {
   if (stockCode && /^\d{6}$/.test(stockCode)) {
     return `https://stock.naver.com/domestic/stock/${stockCode}/total`;
   }
-  return `https://stock.naver.com/search?query=${encodeURIComponent(corpName || stockCode || '')}`;
+  return naverSearchUrl(corpName || stockCode || '');
 }
 
 // 도넛 차트용 색상 — Liquid Ledger 톤(파스텔 한국 빨/파/그린/옐로) + 보조 색.
