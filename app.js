@@ -1097,7 +1097,8 @@ async function refreshQuotes() {
       if (tk.startsWith('KRW-')) {
         const bare = tk.slice(4);
         const usdKey = `crypto:${bare}-USD`;
-        if (bare && !seen.has(usdKey)) {
+        // 업비트 시세가 이미 있으면 대체용 USD 시세는 필요 없다(코인마다 야후 호출 1건).
+        if (bare && !state.quotes[tk] && !seen.has(usdKey)) {
           seen.add(usdKey);
           tickers.push({ type: 'crypto', ticker: `${bare}-USD` });
         }
@@ -1144,7 +1145,7 @@ async function refreshQuotes() {
     renderTickerStrip(r.cacheUpdatedAt);
     renderAssets();
     renderTotals();
-    renderDashboard();
+    if (state.tab === 'assets') renderDashboard();
   } catch (e) {
     console.warn('quotes fail', e);
   }
@@ -1299,6 +1300,7 @@ function evalHoldingSpec(spec) {
       const bare = String(spec.ticker || '').toUpperCase().replace(/^KRW-/, '').replace(/-USD$/, '');
       const usdQ = bare ? state.quotes[`${bare}-USD`] : null;
       if (usdQ?.price != null && fx) {
+        out.avgInKRW = true;
         out.priceUSD = usdQ.price;
         out.priceKRW = usdQ.price * fx;
         out.valueKRW = qty * usdQ.price * fx;
@@ -1884,7 +1886,7 @@ function renderPortfolioTable() {
     const qtyStr = spec.quantity != null ? fmtQty(spec.quantity) : '';
     // USD 자산은 평단 $ · 현재가 $ 로 표기. 평가금액·손익은 KRW 환산 (pf-val / pf-pl 열).
     const avgStr = spec.avgCost && Number(spec.avgCost) > 0
-      ? (isUsd ? `평단 $${Number(spec.avgCost).toFixed(2)}` : `평단 ₩${Math.round(spec.avgCost).toLocaleString('ko-KR')}`)
+      ? (isUsd && !ev.avgInKRW ? `평단 $${Number(spec.avgCost).toFixed(2)}` : `평단 ₩${Math.round(spec.avgCost).toLocaleString('ko-KR')}`)
       : '';
     // 비상장/custom 종목이고 avgCost=0 이면 "평단 입력 필요" 경고 배지 추가.
     const needsAvg = ['custom', 'fund', 'bond'].includes(spec.assetType)
@@ -1928,6 +1930,7 @@ function renderPortfolioTable() {
     const hs = (a.holdings || []).map(h => ({ h, ev: evalHoldingSpec({
       assetType: h.assetType, ticker: h.ticker, quantity: h.quantity,
       avgCost: h.avgCost, currency: h.currency, institution: a.institution,
+      manualPriceKRW: h.manualPriceKRW,
     }) })).sort((x, y) => y.ev.valueKRW - x.ev.valueKRW);
     for (const { h, ev: hev } of hs) {
       parts.push(renderHoldingRow(h, h.label || h.ticker, hev.valueKRW, hev, true));
@@ -2068,6 +2071,8 @@ function renderEvents() {
 }
 
 function setupEvents() {
+  // 개인 이벤트 저장은 개인 것만 돌려준다 — 서버 공유 이벤트는 남긴다.
+  const withPersonalEvents = (mine) => [...state.events.filter(e => !e.personal), ...(mine || []).map(e => ({ ...e, personal: true }))];
   const addBtn = document.getElementById('ev-add-btn');
   const form = document.getElementById('ev-addform');
   const saveBtn = document.getElementById('ev-save-btn');
@@ -2108,7 +2113,7 @@ function setupEvents() {
     };
     try {
       const r = await apiPost(API.events, { op: 'create', event: ev });
-      state.events = r.events || [];
+      state.events = withPersonalEvents(r.events);
       resetForm();
       renderEvents();
     } catch (e) { alert('이벤트 추가 실패: ' + e.message); }
@@ -2122,7 +2127,7 @@ function setupEvents() {
     if (!ev || !confirm(`'${ev.title}' 이벤트를 삭제할까요?`)) return;
     try {
       const r = await apiPost(API.events, { op: 'delete', id });
-      state.events = r.events || [];
+      state.events = withPersonalEvents(r.events);
       renderEvents();
     } catch (ex) { alert('삭제 실패: ' + ex.message); }
   });
@@ -3877,6 +3882,7 @@ function setupTabs() {
       $$('.tab').forEach(x => x.classList.toggle('active', x.getAttribute('data-tab') === name));
       $$('.panel').forEach(p => p.classList.add('hidden'));
       $('#panel-' + name).classList.remove('hidden');
+      if (name === 'assets') renderDashboard();
       if (name === 'spend') renderSpend();
       if (name === 'graph') renderGraph();
       if (name === 'calendar') renderMarketCalendar();
@@ -4562,7 +4568,7 @@ function myTransferKeywords() {
 function isLikelyTransfer(desc) {
   const s = String(desc || '').trim();
   if (!s) return false;
-  // 증권·거래소 키워드가 있으면 '이체' 단어 없어도 이체로 판정 (예: "토스증권권기웅").
+  // 증권·거래소 키워드가 있으면 '이체' 단어 없어도 이체로 판정 (예: "토스증권홍길동").
   if (isBrokerageTransfer(s)) return true;
   // 일반 은행 이체는 "이체/송금/transfer" 단어 + 내 계좌 키워드 모두 필요.
   if (!/이체|송금|transfer/i.test(s)) return false;
@@ -4920,7 +4926,8 @@ function setupBrokerLink() {
     } catch (ex) {
       if (ex.hint === 'ip_not_allowed') {
         const ip = await loadEgressIp();
-        setErr(`동기화 실패: 토스가 서버 IP를 차단했습니다(403). 서버 IP ${ip ? `(${ip}) ` : ''}를 토스증권 설정 › Open API › 허용 IP 관리에 등록한 뒤 다시 시도하세요.`);
+        if (!ip && egressDynamicMsg) setErr(`동기화 실패: 토스가 서버 IP를 차단했습니다(403). ${egressDynamicMsg}`);
+        else setErr(`동기화 실패: 토스가 서버 IP를 차단했습니다(403). 서버 IP ${ip ? `(${ip}) ` : ''}를 토스증권 설정 › Open API › 허용 IP 관리에 등록한 뒤 다시 시도하세요.`);
         refreshIpNote();
       } else if (ex.hint === 'auth') {
         setErr('동기화 실패: ' + (ex.message || ex) + ' — Client ID/Secret을 확인하거나 재발급하세요.');
@@ -5125,30 +5132,27 @@ function setupAssetImport() {
 
   // 비밀번호 입력/수정 시 자동 재시도 (파일이 이미 선택된 경우).
   if (passwordInput) {
-    let debounce;
-    passwordInput.addEventListener('input', () => {
-      clearTimeout(debounce);
-      debounce = setTimeout(async () => {
-        const file = fileInput.files[0];
-        if (!file) return;
-        err.textContent = '';
-        const isPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
-        if (isPdf) {
-          try {
-            await loadPdfImport(file, passwordInput.value || '');
-            stage1.classList.add('hidden');
-            stage2.classList.remove('hidden');
-          } catch (ex) {
-            err.textContent = ex.message;
-          }
-          return;
+    // 글자마다가 아니라 다 쓴 뒤(Enter·포커스 이동)에만 — 시도마다 PDF 전체를 다시 올린다.
+    passwordInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      err.textContent = '';
+      const isPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+      if (isPdf) {
+        try {
+          await loadPdfImport(file, passwordInput.value || '');
+          stage1.classList.add('hidden');
+          stage2.classList.remove('hidden');
+        } catch (ex) {
+          err.textContent = ex.message;
         }
-        const presetKey = presetSel.value;
-        if (!presetKey) return;
-        const preset = ASSET_PRESETS[presetKey];
-        // 파일 change 이벤트와 동일 경로를 타도록 input change 한번 발화시키는 대신 직접 호출.
-        fileInput.dispatchEvent(new Event('change'));
-      }, 400);
+        return;
+      }
+      const presetKey = presetSel.value;
+      if (!presetKey) return;
+      const preset = ASSET_PRESETS[presetKey];
+      // 파일 change 이벤트와 동일 경로를 타도록 input change 한번 발화시키는 대신 직접 호출.
+      fileInput.dispatchEvent(new Event('change'));
     });
   }
 
@@ -5584,6 +5588,7 @@ async function syncPushNow() {
     const meta = syncReadMeta();
     meta.lastPushAt = j.savedAt;
     meta.lastPushBytes = j.bytes;
+    meta.pinWarning = j.pinWarning || null;
     syncWriteMeta(meta);
     return j;
   } finally {
@@ -5753,6 +5758,7 @@ async function submitConfirmCode() {
   const input = document.getElementById('sync-confirm-input');
   const errEl = document.getElementById('sync-confirm-error');
   const submitBtn = document.getElementById('sync-confirm-submit');
+  if (submitBtn?.disabled) return;   // 4자리 자동 제출과 Enter 가 겹쳐 두 번 나가지 않게
   const v = (input?.value || '').trim();
   if (!/^\d{4}$/.test(v)) {
     if (errEl) errEl.textContent = '4자리 숫자를 입력해주세요';
@@ -5807,8 +5813,14 @@ function openSyncModal() {
   if (!modal) return;
   modal.classList.remove('hidden');
   if (!syncState.enabled) { showSyncStage('disabled'); return; }
-  if (syncReadCred()) renderSyncActiveStage();
-  else showSyncStage('idle');
+  if (syncReadCred()) {
+    renderSyncActiveStage();
+    // 자동 백업은 결과를 띄울 자리가 없으므로 고정 실패는 여기서 보여 준다.
+    const warn = syncReadMeta().pinWarning;
+    const status = document.getElementById('sync-action-status');
+    status.textContent = warn ? `⚠ ${warn}` : '';
+    status.className = 'sync-action-status' + (warn ? ' err' : '');
+  } else showSyncStage('idle');
 }
 function closeSyncModal() {
   const modal = document.getElementById('sync-modal');
@@ -5831,7 +5843,12 @@ function renderSyncActiveStage() {
   if (meta.lastPushAt) metaText += `${metaText ? ' · ' : ''}마지막 백업 ${meta.lastPushAt}`;
   if (meta.lastPushBytes) metaText += `${metaText ? ' · ' : ''}${meta.lastPushBytes.toLocaleString('en-US')} bytes`;
   metaEl.textContent = metaText || '아직 백업 없음';
-  document.getElementById('sync-action-status').textContent = '';
+}
+
+// 파일은 올라갔는데 고정만 실패하면 다른 기기가 옛 백업을 받는다 — 성공처럼 보이지 않게 알린다.
+function showPushStatus(status, j, okText) {
+  status.textContent = j.pinWarning ? `⚠ ${j.pinWarning}` : okText;
+  status.className = 'sync-action-status ' + (j.pinWarning ? 'err' : 'ok');
 }
 
 async function startPairingFlow() {
@@ -5933,9 +5950,7 @@ async function tryFirstSyncAction() {
         status.className = 'sync-action-status ok';
       } else {
         // 사용자가 거절 → 로컬 그대로 두고, 즉시 push 로 텔레그램 백업 갱신
-        await syncPushNow();
-        status.textContent = '✓ 로컬 데이터를 텔레그램에 새로 백업했습니다';
-        status.className = 'sync-action-status ok';
+        showPushStatus(status, await syncPushNow(), '✓ 로컬 데이터를 텔레그램에 새로 백업했습니다');
       }
     }
   } catch (e) {
@@ -5943,8 +5958,7 @@ async function tryFirstSyncAction() {
       // 첫 페어링이고 백업 없음 → 즉시 push
       try {
         const j = await syncPushNow();
-        status.textContent = `✓ 첫 백업 완료 (${j.bytes.toLocaleString('en-US')} bytes)`;
-        status.className = 'sync-action-status ok';
+        showPushStatus(status, j, `✓ 첫 백업 완료 (${j.bytes.toLocaleString('en-US')} bytes)`);
       } catch (e2) {
         status.textContent = '백업 실패: ' + (e2.message || e2);
         status.className = 'sync-action-status err';
@@ -6047,8 +6061,7 @@ async function setupSync() {
     status.textContent = '백업 중…'; status.className = 'sync-action-status';
     try {
       const j = await syncPushNow();
-      status.textContent = `✓ 백업 완료 (${j.bytes.toLocaleString('en-US')} bytes, ${j.savedAt})`;
-      status.className = 'sync-action-status ok';
+      showPushStatus(status, j, `✓ 백업 완료 (${j.bytes.toLocaleString('en-US')} bytes, ${j.savedAt})`);
       renderSyncActiveStage();
     } catch (e) {
       status.textContent = '실패: ' + (e.message || e);
@@ -6232,8 +6245,11 @@ window._openHistoryChart = async (type, ticker, label) => {
 
 async function loadAndRenderHistory() {
   const { type, ticker, range } = chartState;
+  // 기다리는 동안 다른 종목·기간을 골랐으면 늦게 온 응답은 버린다.
+  const outdated = () => chartState.type !== type || chartState.ticker !== ticker || chartState.range !== range;
   try {
     const r = await apiGet(`${API.history}?type=${encodeURIComponent(type)}&ticker=${encodeURIComponent(ticker)}&range=${range}`);
+    if (outdated()) return;
     if (!r.ok) {
       document.getElementById('chart-meta').textContent = '데이터 없음: ' + (r.error || '알 수 없음');
       chartState.points = [];
@@ -6245,6 +6261,7 @@ async function loadAndRenderHistory() {
     updateChartMeta();
     drawHistoryChart();
   } catch (e) {
+    if (outdated()) return;
     document.getElementById('chart-meta').textContent = '오류: ' + e.message;
   }
 }
@@ -6481,7 +6498,7 @@ function stockApiGet(url) {
 
 function formatIndexPrice(value, currency, key) {
   if (value == null || !isFinite(value)) return '—';
-  if (key === 'USDKRW') return value.toFixed(2).toLocaleString();
+  if (key === 'USDKRW') return value.toLocaleString('ko-KR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (currency === 'KRW') return Math.round(value).toLocaleString('ko-KR');
   // S&P / NASDAQ / VIX / WTI / GOLD 등은 소수점 2자리
   if (Math.abs(value) >= 1000) return value.toLocaleString('en-US', { maximumFractionDigits: 2 });
@@ -6546,6 +6563,7 @@ function renderStock() {
   setupPensionRange();
   stopStockRefresh();
   startStockRefresh();
+  if (justLoaded) ensureFlowsTicker();   // 위에서 함께 멈춘 수급 자동 갱신을 되살린다(새로 부른 경우엔 응답 뒤에 켜진다)
 }
 function startStockRefresh() {
   // 5분 폴링 (연기금은 24h TTL, hyperliquid 는 30s TTL — 같이 호출해도 캐시가 흡수)
@@ -6872,10 +6890,12 @@ async function loadMovers() {
   const market = state.stockMarket || 'kr';
   try {
     const r = await stockApiGet(`/api/stock-movers?market=${market}`);
+    if (market !== (state.stockMarket || 'kr')) return;   // 그 사이 국내/해외를 바꿨다
     if (r && r.ok) {
       fillMovers(r.gainers || [], r.losers || [], r.note || '');
     }
   } catch (e) {
+    if (market !== (state.stockMarket || 'kr')) return;
     console.warn('[stock] movers fetch failed', e);
     fillMovers([], [], '데이터 없음');
   }
@@ -6895,9 +6915,11 @@ function fillMoverList(el, items, dir, note) {
     const cls = (it.changePct != null && it.changePct >= 0) ? 'up' : 'down';
     const arrow = (it.changePct != null && it.changePct >= 0) ? '▲' : '▼';
     const pct = it.changePct != null ? fmtPct(it.changePct) : '—';
-    const price = it.price != null ? Math.round(it.price).toLocaleString('ko-KR') : '—';
     // mover-row 의 type 추정: 6자리 숫자 = 국내, 그 외 = 해외.
     const type = /^\d{6}$/.test(it.code || '') ? 'stock_kr' : 'stock_us';
+    const price = it.price == null ? '—'
+      : type === 'stock_us' ? '$' + it.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : Math.round(it.price).toLocaleString('ko-KR');
     const href = safeHttpUrl(buildNaverStockUrl({ code: it.code, name: it.name, market: it.market, type }));
     return `
       <a class="mover-row" data-code="${esc(it.code || '')}" data-name="${esc(it.name || '')}"
@@ -7180,12 +7202,14 @@ async function loadStockDetail(code, type) {
         ? stockApiGet(`/api/stock-news?q=${encodeURIComponent(name)}&limit=5`).catch(() => null)
         : Promise.resolve(null),
     ]);
+    if (inlineChart.code !== code) return;   // 그 사이 다른 종목을 골랐다
     if (!r || !r.ok) {
       box.innerHTML = '<div class="scd-loading muted small">상세 정보를 불러오지 못했습니다.</div>';
       return;
     }
     renderStockDetail(box, r, (nr && nr.ok && Array.isArray(nr.news)) ? nr.news : []);
   } catch (e) {
+    if (inlineChart.code !== code) return;
     console.warn('[stock] detail failed', e);
     box.innerHTML = '<div class="scd-loading muted small">상세 정보를 불러오지 못했습니다.</div>';
   }
@@ -7387,8 +7411,10 @@ async function loadInlineHistory() {
   const { type, code, range } = inlineChart;
   if (!type || !code) return;
   if (metaEl) metaEl.textContent = '로딩중…';
+  const outdated = () => inlineChart.type !== type || inlineChart.code !== code || inlineChart.range !== range;
   try {
     const r = await apiGet(`${API.history}?type=${encodeURIComponent(type)}&ticker=${encodeURIComponent(code)}&range=${range}`);
+    if (outdated()) return;
     if (!r.ok) {
       inlineChart.points = [];
       if (metaEl) metaEl.textContent = '데이터 없음: ' + (r.error || '알 수 없음');
@@ -7400,6 +7426,7 @@ async function loadInlineHistory() {
     updateInlineMeta();
     drawPriceChart(canvas, inlineChart.points, { currency: inlineChart.currency, range, height: 260 });
   } catch (e) {
+    if (outdated()) return;
     if (metaEl) metaEl.textContent = '오류: ' + e.message;
   }
 }
@@ -7483,7 +7510,7 @@ async function loadNpsPortfolio() {
   const out = $('#nps-wrap');
   if (!out) return;
   try {
-    const r = await fetch('/api/nps-portfolio?perPage=100', { credentials: 'same-origin' });
+    const r = await fetch('/api/nps-portfolio?perPage=50', { credentials: 'same-origin' });
     if (!r.ok) {
       out.innerHTML = `<div class="pension-empty muted small">data.go.kr 응답 실패 (${r.status})</div>`;
       return;
@@ -7530,7 +7557,7 @@ function fillNpsPortfolio(payload) {
           }</tr>`).join('')}
         </tbody>
       </table>
-      ${rows.length > 50 ? `<div class="muted small" style="padding:8px 4px;">상위 50건 표시 · 전체 ${esc(String(rows.length))}건</div>` : ''}
+      ${Number(payload.totalCount ?? rows.length) > 50 ? `<div class="muted small" style="padding:8px 4px;">상위 50건 표시 · 전체 ${esc(String(payload.totalCount ?? rows.length))}건</div>` : ''}
     </div>`;
   out.innerHTML = sourceHtml + tableHtml;
 }

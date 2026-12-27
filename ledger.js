@@ -267,6 +267,15 @@
 
     const catOptions = (sel) => C.SPEND_CATS.map(c => `<option value="${c.key}"${c.key === sel ? ' selected' : ''}>${c.label}</option>`).join('');
 
+    // 다시 그리면 작성 중이던 지출 폼과 포커스가 사라지므로 잠깐 들고 있다가 되돌린다.
+    const oldForm = document.getElementById('lg-extra-form');
+    const draft = oldForm && ui.showForm ? Object.fromEntries(new FormData(oldForm)) : null;
+    if (draft && ui.renderedMonth !== month) delete draft.date;
+    ui.renderedMonth = month;
+    const focused = host.contains(document.activeElement)
+      ? Array.from(document.activeElement.attributes).filter(a => a.name === 'name' || a.name.startsWith('data-lg-'))
+        .map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join('') : '';
+
     host.innerHTML = `
       <div class="lg-card">
         <div class="lg-card-head">
@@ -410,7 +419,23 @@
           <p class="muted small">고정비 항목과 이름이 같은 '매월 반복' 거래는 두 번 더하지 않아요.</p>
         </div>` : ''}
       </div>`;
+
+    const form = document.getElementById('lg-extra-form');
+    if (form && draft) for (const [k, v] of Object.entries(draft)) form.elements[k].value = v;
+    if (focused) { const el = host.querySelector(focused); if (el) el.focus({ preventScroll: true }); }
   }
+
+  // change 는 누르는 도중(포커스가 빠질 때) 온다. 바로 다시 그리면 누르던 버튼이 사라져 클릭이 안 먹는다.
+  let pressing = false, renderPending = false;
+  document.addEventListener('pointerdown', () => { pressing = true; }, true);
+  for (const type of ['pointerup', 'pointercancel']) {
+    document.addEventListener(type, () => setTimeout(() => {
+      pressing = false;
+      if (renderPending) { renderPending = false; render(); }
+    }, 0), true);
+  }
+  // 한 박자 늦춰 Tab 으로 옮겨 간 포커스가 자리 잡은 뒤에 그린다.
+  const renderSoon = () => setTimeout(() => { if (pressing) renderPending = true; else render(); }, 0);
 
   function onClick(e) {
     const host = document.getElementById('spend-sub-ledger');
@@ -455,7 +480,7 @@
       const s = readSettings();
       const v = Number(t.value) || 0;
       if (key === 'bonusMan') s.bonusMan[ui.month] = v; else s[key] = v;
-      writeSettings(s); render(); return;
+      writeSettings(s); renderSoon(); return;
     }
     const lid = t.getAttribute('data-lg-fixed-label');
     const aid = t.getAttribute('data-lg-fixed-amt');
@@ -466,11 +491,11 @@
         if (lid) f.label = String(t.value || '').trim().slice(0, 40) || f.label;
         else f.amount = Math.max(0, Math.round((Number(t.value) || 0) * 10000));
       }
-      writeSettings(s); render(); return;
+      writeSettings(s); renderSoon(); return;
     }
     const txId = t.getAttribute('data-lg-cat');
     if (txId) {
-      txOp({ op: 'update', transaction: { id: txId, spendCat: t.value } }).then(render).catch(err => alert('분류 저장 실패: ' + err.message));
+      txOp({ op: 'update', transaction: { id: txId, spendCat: t.value } }).then(renderSoon).catch(err => alert('분류 저장 실패: ' + err.message));
     }
   }
 

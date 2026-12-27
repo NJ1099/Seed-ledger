@@ -2,6 +2,7 @@
 // (네이버·야후 화면 구조가 바뀌면 이 조각을 실제 응답으로 갱신하고 파서를 고친다.)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -224,4 +225,77 @@ test('서비스: 업종 페이지를 받으면 주도주·섹터·지도를 같�
   const l2 = await svc.leaders('kr');
   assert.equal(l2.items[0].code, '005930');
   assert.equal(bufferCalls, before);
+});
+
+test('서비스: 한 업종만 실패하면 다시 묻고, 그래도 안 되면 짧게만 담는다', async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let semiFails = 1;
+  const httpsGetBuffer = async (url) => {
+    if (url.includes('no=278') && semiFails-- > 0) return { ok: false, status: 429, body: '' };
+    const body = url.includes('no=278') ? DETAIL_SEMI : url.includes('no=261') ? DETAIL_PHARMA : url.includes('sise_group.naver') ? UPJONG_LIST : null;
+    return { ok: !!body, status: body ? 200 : 404, body: body || '' };
+  };
+  const make = () => M.createMarketService({ httpsGet: async () => ({ ok: false, body: '' }), httpsGetBuffer, fetchYahoo: async () => ({}), fetchNews: async () => [], awaitRefresh: true });
+  const hasSamsung = async (svc) => (await svc.leaders('kr')).items.some((x) => x.code === '005930');
+  assert.equal(await hasSamsung(make()), true, '한 번 실패는 재시도로 메운다');
+
+  const svc = make();
+  semiFails = 2;
+  assert.equal(await hasSamsung(svc), false);
+  now += 31_000;   // 정상 결과라면 3분 남지만 빠진 결과는 30초
+  assert.equal(await hasSamsung(svc), true);
+  now += 10 * 60_000;
+  semiFails = 2;
+  assert.equal(await hasSamsung(svc), true, '이전에 읽은 업종으로 메운다');
+});
+
+test('서비스: 미국 시세 폴백은 전일 종가 기준(range=1d)이다', async () => {
+  const urls = [];
+  const svc = M.createMarketService({
+    httpsGet: async (u) => { urls.push(u); return { ok: false, body: '' }; }, httpsGetBuffer: async () => ({ ok: false }),
+    fetchYahoo: async () => ({}), getYahooSession: async () => null, fetchNews: async () => [],
+  });
+  await svc.sectors('us', 'change');
+  const charts = urls.filter((u) => u.includes('/v8/finance/chart/'));
+  assert.ok(charts.length > 0 && charts.every((u) => u.includes('range=1d')), charts[0]);
+});
+
+// market.js(화면)의 받아 오기 함수만 잘라 가짜 fetch 로 돌린다.
+const MARKET_SRC = readFileSync(new URL('../market.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const cutMarket = (from, to) => { const a = MARKET_SRC.indexOf(from); const b = MARKET_SRC.indexOf(to, a); assert.ok(a >= 0 && b > a, from); return MARKET_SRC.slice(a, b); };
+const tick = () => new Promise((r) => setImmediate(r));
+
+test('화면: 정렬을 바꾸면 늦게 온 옛 정렬 응답은 버리고, 갱신이 실패하면 이전 목록을 남긴다', async () => {
+  const ui = { data: {}, loading: new Set(), sort: { kr: 'change' }, status: null };
+  const wait = [];
+  const fetch = (url) => new Promise((ok) => { wait.push({ url, send: (j) => ok({ json: async () => j }) }); });
+  const load = new Function('ui', 'fetch', `${cutMarket('  async function load(', '  async function refresh(')}\nreturn load;`)(ui, fetch);
+  const a = load('sectors', 'kr');
+  ui.sort.kr = 'value';
+  const b = load('sectors', 'kr');
+  assert.equal(wait.length, 2);
+  wait[1].send({ ok: true, items: ['거래대금순'] }); await b;
+  wait[0].send({ ok: true, items: ['등락률순'] }); await a;
+  assert.deepEqual(ui.data['sectors:kr'].items, ['거래대금순']);
+  const c = load('sectors', 'kr');
+  wait[2].send({ ok: false, error: 'http 429' }); await c;
+  assert.deepEqual([ui.data['sectors:kr'].items[0], ui.data['sectors:kr'].stale], ['거래대금순', true]);
+});
+
+test('화면: 같은 차트는 55초 동안 한 번만 부르고, 실패는 담지 않는다', async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let calls = 0, ok = true;
+  const fetch = async () => { calls++; return { json: async () => (ok ? { ok: true, points: [{ t: 1, c: 1 }] } : { ok: false }) }; };
+  const fetchHistory = new Function('fetch', `${cutMarket('  const histCache =', '  function drawArea(')}\nreturn fetchHistory;`)(fetch);
+  const draw = () => Promise.all(['A', 'B', 'C', 'D', 'E', 'F'].map((x) => fetchHistory('index', x, '1d')));
+  await draw(); await draw();
+  assert.equal(calls, 6);
+  await fetchHistory('index', 'A', '1w');
+  assert.equal(calls, 7, '기간 하나를 바꾸면 한 건만');
+  now += 56_000;
+  ok = false;
+  await draw(); await tick(); await draw();
+  assert.equal(calls, 19);
 });
