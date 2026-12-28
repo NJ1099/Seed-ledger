@@ -5943,11 +5943,12 @@ async function tryFirstSyncAction() {
   const status = document.getElementById('sync-action-status');
   status.textContent = '☁ 텔레그램 채팅 확인 중…';
   status.className = 'sync-action-status';
+  let localCount = 0;
   try {
     // 🔴 **로컬은 받아오기 전에 센다.** 예전에는 pull 이 복원까지 해 버린 뒤에 셌기 때문에
     //    이 숫자가 사실은 "원격 백업의 건수"였고, 사용자는 자기 데이터가 아닌 것을 보고
     //    판단했다. 그리고 "취소"를 눌러도 로컬은 이미 날아간 상태였다.
-    const localCount = (() => {
+    localCount = (() => {
       const a = lsGetAccounts(); const t = lsGetTx(); const s = lsGetSnapshots();
       return (a.accounts?.length || 0) + (t.transactions?.length || 0) + Object.keys(s).length;
     })();
@@ -5970,7 +5971,12 @@ async function tryFirstSyncAction() {
       }
     }
   } catch (e) {
-    if (String(e).includes('no-backup') || String(e).includes('no-document')) {
+    const noBackup = String(e).includes('no-backup') || String(e).includes('no-document');
+    if (noBackup && localCount === 0) {
+      // 🔴 이 기기가 비어 있으면 첫 백업을 만들지 않는다. 빈 백업이 고정되면 채팅에 남아 있는
+      //    예전 백업(연동 해제가 고정을 풀던 시절의 것)이 더 찾기 어려워진다.
+      status.textContent = '고정된 백업이 없습니다. 예전 백업이 있다면 텔레그램 채팅에서 가장 최근 seed-state 파일을 고정한 뒤 「최신 백업 복원」을 눌러 주세요. 처음이라면 자산을 입력할 때 자동으로 백업됩니다.';
+    } else if (noBackup) {
       // 첫 페어링이고 백업 없음 → 즉시 push
       try {
         const j = await syncPushNow();

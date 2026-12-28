@@ -366,7 +366,7 @@ test('🔴 첫 페어링은 물어보기 **전에** 로컬을 덮어쓰지 않�
     '받아오기가 복원까지 해 버린다 — 물어보기 전에 로컬이 사라진다');
 
   // 로컬 건수를 pull 보다 **먼저** 세는지 — 순서가 이 버그의 핵심이었다.
-  const iCount = body.indexOf('const localCount');
+  const iCount = body.indexOf('localCount = (() =>');
   const iPull = body.indexOf('syncPullNow(');
   assert.ok(iCount > 0 && iPull > 0, '로컬 건수 계산 또는 pull 호출을 찾지 못했다');
   assert.ok(iCount < iPull,
