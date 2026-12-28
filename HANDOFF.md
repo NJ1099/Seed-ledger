@@ -1953,7 +1953,7 @@ HIP-3 빌더 DEX 의 `universe[i].name` 은 **`"{dex}:{symbol}"` prefix 형태**
 | POST | `/api/sync/confirm` | 4자리 확인 코드 검증 후 cred 발급 | 5분 TTL, 시도 3회 제한 |
 | POST | `/api/sync/push` | localStorage 스냅샷을 봇이 텔레그램 채팅에 핀 | Bearer cred |
 | POST | `/api/sync/pull` | 텔레그램 채팅의 핀 메시지에서 백업 회수 | Bearer cred |
-| POST | `/api/sync/disconnect` | 핀 해제 + 알림 메시지 | Bearer cred |
+| POST | `/api/sync/disconnect` | 자격 폐기 + 알림 메시지 (백업 핀은 그대로 둔다 — 복원이 핀만 본다) | Bearer cred |
 | GET | `/api/stock-detail?code=...` | 종목 상세 (재무제표·EPS 등) | 라운드 34 신설 |
 | GET | `/api/market-calendar` | 주식 캘린더 (실적·FOMC 등 31건 + 가이드) | 라운드 24. 날짜는 **KST 기준** |
 | GET | `/api/earnings-calendar` | 보유 종목 실적 발표 일정 | Yahoo quoteSummary + DART `결산실적공시예고` |

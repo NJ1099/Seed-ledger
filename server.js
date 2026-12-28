@@ -3348,12 +3348,64 @@ let krxLastAuth = null; // { authenticated: bool, errorCode: string, ts: string 
 //    KRX 조회가 400 이면 캐시를 비우고 **즉시 재로그인**했다 — 비밀번호가 틀린 상태에서는
 //    방문자가 KRX 화면을 열 때마다 실패 횟수를 깎아 먹는 구조였다.
 //    이 코드들은 기다린다고 풀리지 않는다. 고치려면 사람이 비밀번호를 바꾸거나 잠금을
-//    풀어야 하고, 환경변수를 바꾸면 Render 가 재시작하므로 차단도 함께 풀린다.
-//    그래서 **시간이 아니라 재시작(또는 관리자의 강제 판정)으로만** 푼다. 시간으로 풀면
-//    틀린 비밀번호가 하루 몇 번씩 조용히 실패 횟수를 쌓는다.
+//    풀어야 한다. 그래서 **시간이 아니라 KRX_ID/KRX_PW 변경(또는 관리자의 강제 판정)으로만**
+//    푼다. 시간으로 풀면 틀린 비밀번호가 하루 몇 번씩 조용히 실패 횟수를 쌓는다.
 //    코드 뜻은 KRX 로그인 화면(login.jsp?site=mdc)과 /inc/js/i18n/messages_ko.json 에서 확인.
+//
+// 차단은 공유 저장소에 둔다(2026-12-28). 메모리에만 두면 서버리스 인스턴스끼리 서로 모른다.
+// Upstash 가 없으면 예전처럼 메모리만 쓴다(상시 서버 한 대에서는 그걸로 충분하다).
 const KRX_CRED_ERRORS = new Set(['CD005', 'CD006', 'CD007', 'CD010']);
-let krxAuthBlock = null;    // { errorCode: string, ts: string } — 있으면 자동 로그인 안 함
+let krxAuthBlock = null;    // { errorCode: string, ts: string, saved: bool } — 있으면 자동 로그인 안 함
+const KRX_BLOCK_KEY = 'seed:krx:auth-block';
+const KRX_BLOCK_RECHECK_MS = 5 * 60 * 1000;   // 다른 인스턴스에서 풀렸는지 다시 보는 간격
+let krxBlockCheckedAt = 0;
+
+/** 어떤 자격증명으로 막혔는지 구분하는 꼬리표. 비밀번호를 고치면 달라져 차단이 저절로 풀린다. */
+function krxCredTag() {
+  const id = (process.env.KRX_ID || '').trim();
+  const pw = (process.env.KRX_PW || '').trim();
+  return crypto.createHmac('sha256', UPSTASH_TOKEN).update(`${id}\n${pw}`).digest('hex').slice(0, 16);
+}
+
+async function saveKrxAuthBlock() {
+  const block = krxAuthBlock;
+  if (!upstashEnabled() || !block) return;
+  try {
+    await kvSetJSON(KRX_BLOCK_KEY, { errorCode: block.errorCode, ts: block.ts, cred: krxCredTag() });
+    block.saved = true;
+  } catch (e) {
+    logLine('error', 'krx.block.save', { err: String(e) });
+  }
+}
+
+/**
+ * 지금 자동 로그인이 막혀 있으면 그 기록을, 아니면 null 을 돌려준다.
+ * 저장소를 못 읽으면 막힌 것으로 본다 — KRX 화면이 잠깐 비는 쪽이 계정이 잠기는 것보다 낫다.
+ */
+async function loadKrxAuthBlock() {
+  if (!upstashEnabled()) return krxAuthBlock;
+  const before = krxAuthBlock;
+  if (before && Date.now() - krxBlockCheckedAt < KRX_BLOCK_RECHECK_MS) return before;
+  if (before && !before.saved) {
+    // 저장에 실패했던 차단이다. 저장소에 없다고 풀면 안 되므로 읽는 대신 다시 저장한다.
+    krxBlockCheckedAt = Date.now();
+    await saveKrxAuthBlock();
+    return krxAuthBlock;
+  }
+  let saved;
+  try {
+    saved = await kvGetJSON(KRX_BLOCK_KEY);
+  } catch (e) {
+    logLine('warn', 'krx.block.load', { err: String(e) });
+    return before || { errorCode: 'STORE_DOWN', ts: nowKST(), saved: false };
+  }
+  if (krxAuthBlock !== before) return krxAuthBlock;   // 읽는 사이에 이 인스턴스의 판정이 바뀌었다
+  krxBlockCheckedAt = Date.now();
+  krxAuthBlock = saved && saved.cred === krxCredTag()
+    ? { errorCode: saved.errorCode, ts: saved.ts, saved: true }
+    : null;
+  return krxAuthBlock;
+}
 // 동시에 들어온 조회들이 각자 로그인하지 않도록 진행 중인 로그인 하나를 나눠 쓴다.
 let krxLoginInFlight = null;
 
@@ -3507,9 +3559,9 @@ async function buildKrxAuthSession() {
  */
 async function getKrxSession({ force = false } = {}) {
   if (krxSessionCache && krxSessionCache.expiresAt > Date.now()) return krxSessionCache.cookieJar;
-  if (krxAuthBlock && !force) return '';
   if (krxLoginInFlight) return krxLoginInFlight;
   const p = (async () => {
+    if (!force && await loadKrxAuthBlock()) return '';
     const result = await buildKrxAuthSession();
     krxSessionCache = {
       cookieJar: result.cookieJar,
@@ -3520,16 +3572,21 @@ async function getKrxSession({ force = false } = {}) {
     // 진단용 마지막 로그인 결과 기록 (자격증명 값은 미포함).
     krxLastAuth = { authenticated: result.authenticated, errorCode: result.errorCode, errCnt: result.errCnt, ts: nowKST() };
     if (KRX_CRED_ERRORS.has(result.errorCode)) {
-      krxAuthBlock = { errorCode: result.errorCode, ts: krxLastAuth.ts };
+      krxAuthBlock = { errorCode: result.errorCode, ts: krxLastAuth.ts, saved: false };
+      krxBlockCheckedAt = Date.now();
       // 실패한 쿠키를 들고 있어 봐야 조회가 400 만 받는다 — 캐시에서도 뺀다.
       krxSessionCache = null;
+      await saveKrxAuthBlock();   // 서버리스는 응답이 나가면 멈추므로 저장까지 기다린다
       logLine('warn', 'krx.login.blocked', {
         errorCode: result.errorCode,
-        hint: '자동 재로그인 중단 — 비밀번호를 고친 뒤 재시작하거나 관리자 강제 판정으로 푼다',
+        hint: '자동 재로그인 중단 — KRX_PW 를 고치거나 관리자 강제 판정으로 푼다',
       });
       return '';
     }
-    if (result.authenticated) krxAuthBlock = null;
+    if (result.authenticated && (krxAuthBlock || force)) {
+      krxAuthBlock = null;
+      if (upstashEnabled()) await kvDel(KRX_BLOCK_KEY).catch((e) => logLine('warn', 'krx.block.clear', { err: String(e) }));
+    }
     return result.cookieJar;
   })();
   krxLoginInFlight = p;
@@ -4133,6 +4190,7 @@ async function handleKrxAuthCheck(req, res) {
     //    "로그인 실패 (IP 차단 가능)" 으로 읽혔다.
     const checked = !!krxLastAuth;
     const lastCode = checked ? (krxLastAuth.errorCode || 'UNKNOWN') : 'NOT_CHECKED';
+    const block = hasCreds ? await loadKrxAuthBlock() : null;
     return reply(res, 200, {
       ok: true,
       hasCreds,
@@ -4142,8 +4200,10 @@ async function handleKrxAuthCheck(req, res) {
       errorCode: lastCode,
       hint: KRX_AUTH_HINT[lastCode] || lastCode,
       cooldown: true,
-      // 자격증명 오류로 자동 재로그인을 멈춘 상태인지. true 면 재시작이나 강제 판정 전엔 안 풀린다.
-      loginBlocked: !!krxAuthBlock,
+      // 자격증명 오류로 자동 재로그인을 멈춘 상태인지. true 면 KRX_PW 를 고치거나 강제 판정하기 전엔 안 풀린다.
+      // 이 인스턴스가 직접 시도한 적이 없어도(checked:false) 다른 인스턴스의 차단이 보인다.
+      loginBlocked: !!block,
+      blockedBy: block ? block.errorCode : null,
       // 왜 재로그인을 안 했는지 밝힌다. 안 그러면 호출한 쪽이 "쿨다운인가 보다" 하고
       // 계속 두드린다 — 권한 문제면 영원히 안 풀리는데도.
       reason: mayForce ? 'cooldown' : 'admin-only',
@@ -5816,7 +5876,8 @@ async function handleSyncPull(req, res) {
 
 async function handleSyncDisconnect(req, res) {
   // 서버 측에는 사용자별 영구 상태가 없으므로, 사실상 클라이언트가 cred 를 폐기하는 것으로 끝.
-  // 다만 텔레그램 채팅에서 핀을 해제하는 편의 동작은 제공.
+  // 🔴 백업의 핀(고정)은 풀지 않는다. (2026-12-28) 복원(handleSyncPull)은 고정된 메시지 하나만
+  //    보는데 예전에는 여기서 핀을 모두 풀어서, 해제한 뒤 다시 연동하면 백업을 찾지 못했다.
   if (!SYNC_ENABLED) return reply(res, 503, { ok: false, error: 'sync-disabled' });
   if (req.method !== 'POST') return reply(res, 405, { ok: false, error: 'method' });
   if (rateLimited('sync-disconnect', clientIp(req), 10)) return replyRateLimited(res);
@@ -5836,10 +5897,9 @@ async function handleSyncDisconnect(req, res) {
     return reply(res, 502, { ok: false, error: 'revoke-failed', hint: '잠시 후 다시 시도해주세요.' });
   }
 
-  await tgPostJson('unpinAllChatMessages', { chat_id: chatId }).catch(() => {});
   await tgPostJson('sendMessage', {
     chat_id: chatId,
-    text: '🔌 Seed Ledger 연동을 이 기기에서 해제했습니다. 다른 기기에서 다시 페어링하시면 그때까지의 백업이 그대로 복원됩니다.',
+    text: '🔌 Seed Ledger 연동을 이 기기에서 해제했습니다. 다시 페어링하시면 고정된 백업에서 그대로 복원됩니다. 고정된 백업 메시지는 지우거나 고정 해제하지 말아 주세요.',
   }).catch(() => {});
   return reply(res, 200, { ok: true });
 }
@@ -5849,5 +5909,5 @@ module.exports = {
   requestHandler,
   server,
   // 테스트용
-  _test: { triggerSlot, cronSlot, kstClockParts, slotKey, NEWS_PUSH_SLOTS_KST },
+  _test: { triggerSlot, cronSlot, kstClockParts, slotKey, NEWS_PUSH_SLOTS_KST, getKrxSession, signCred },
 };
